@@ -1,62 +1,73 @@
-import { useEffect, useState } from "react";
-import { Eye, EyeOff, Loader2, PauseCircle, PlayCircle, RotateCcw } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { LoadingRing } from "@/components/ui/loading-ring";
+import { RotateCcw } from "@/icons";
 import { useTranslation } from "react-i18next";
 
 import type { AgentSettingsDraft } from "@/components/settings/models/ModelsSettings";
 import {
-  NumberInput,
   ReadOnlyRow,
   SettingsGroup,
   SettingsRow,
   SettingsSectionTitle,
   StatusPill,
 } from "@/components/settings/shared/SettingsControls";
+import type { RuntimeConfigController } from "@/components/settings/system/RuntimeConfigSettings";
+import { LANGFUSE_TRACING_FIELD } from "@/components/settings/system/runtime-config-fields";
+import { getNanobotFeatureErrorOwner } from "@/components/settings/system/systemSettingsHelpers";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { SegmentedControl } from "@/components/ui/segmented-control";
-import { isLoopbackHost } from "@/lib/network";
+import { BlurMorph } from "@/components/ui/motion-primitives";
+import { LocalToastViewport, ToastProvider, useToast } from "@/components/ui/toast";
+import { ToggleButton } from "@/components/ui/toggle-button";
+import { useToastAttempt } from "@/hooks/useToastAttempt";
+import { copyTextToClipboard } from "@/lib/clipboard";
 import { getRuntimeHost, isNativeRuntime } from "@/lib/runtime";
-import type { ApiServicePayload, NanobotFeatureInfo, SettingsPayload } from "@/lib/types";
+import type { NanobotFeatureInfo, SettingsPayload } from "@/lib/types";
 
-export function RuntimeSettings({
-  form,
-  settings,
-  onRestart,
-  isRestarting,
-  requiresRestartPending,
-  apiService,
-  apiServiceLoading,
-  apiServiceAction,
-  apiServiceError,
-  langfuseFeature,
-  capabilitiesLoading,
-  capabilityAction,
-  capabilityError,
-  onApiServiceAction,
-  onInstallCapability,
-}: {
+type RuntimeSettingsProps = {
   form: AgentSettingsDraft;
+  runtimeConfig: RuntimeConfigController;
   settings: SettingsPayload;
   onRestart?: () => void;
   isRestarting?: boolean;
   requiresRestartPending: boolean;
-  apiService: ApiServicePayload | null;
-  apiServiceLoading: boolean;
-  apiServiceAction: "start" | "stop" | null;
-  apiServiceError: string | null;
   langfuseFeature?: NanobotFeatureInfo;
   capabilitiesLoading: boolean;
   capabilityAction: string | null;
   capabilityError: string | null;
-  onApiServiceAction: (
-    action: "start" | "stop",
-    values?: { host: string; port: number; timeout: number; apiKey?: string },
-  ) => void;
   onInstallCapability: (name: string) => void;
-}) {
+};
+
+export function RuntimeSettings(props: RuntimeSettingsProps) {
+  const outerToast = useToast();
+  if (outerToast) {
+    return <RuntimeSettingsInner {...props} />;
+  }
+  return (
+    <ToastProvider scopeKey="runtime">
+      <LocalToastViewport surface="catalog" />
+      <RuntimeSettingsInner {...props} />
+    </ToastProvider>
+  );
+}
+
+function RuntimeSettingsInner({
+  form,
+  runtimeConfig,
+  settings,
+  onRestart,
+  isRestarting,
+  requiresRestartPending,
+  langfuseFeature,
+  capabilitiesLoading,
+  capabilityAction,
+  capabilityError,
+  onInstallCapability,
+}: RuntimeSettingsProps) {
   const { t } = useTranslation();
+  const showToast = useToast();
   const tx = (key: string, fallback: string) => t(key, { defaultValue: fallback });
   const runtimeSurface = settings.surface ?? settings.runtime_surface;
+  const beginHostAction = useToastAttempt(`${runtimeSurface}:${settings.runtime_capabilities?.can_open_logs}:${settings.runtime_capabilities?.can_export_diagnostics}`);
   const runtimeHost = getRuntimeHost(runtimeSurface, settings.runtime_capabilities);
   const openLogs = runtimeHost.openLogs;
   const exportDiagnostics = runtimeHost.exportDiagnostics;
@@ -67,65 +78,120 @@ export function RuntimeSettings({
   const restartingActionLabel = isNativeHost
     ? tx("app.system.restartingEngine", "Restarting engine...")
     : t("app.system.restarting");
-  const [diagnosticsPath, setDiagnosticsPath] = useState<string | null>(null);
-  const [hostActionMessage, setHostActionMessage] = useState<{
-    target: "logs" | "diagnostics";
-    message: string;
-  } | null>(null);
   const [hostActionBusy, setHostActionBusy] =
     useState<"logs" | "diagnostics" | null>(null);
-  const apiDefaults = apiService ?? {
-    installed: false,
-    running: false,
-    managed: false,
-    host: settings.api?.host ?? "127.0.0.1",
-    port: settings.api?.port ?? 8900,
-    timeout: settings.api?.timeout ?? 120,
-    api_key_hint: settings.api?.api_key_hint,
-    endpoint: `http://127.0.0.1:${settings.api?.port ?? 8900}/v1`,
-    command: "nanobot serve",
-  };
-  const [apiHost, setApiHost] = useState(apiDefaults.host);
-  const [apiPort, setApiPort] = useState(apiDefaults.port);
-  const [apiKey, setApiKey] = useState("");
-  const [apiKeyVisible, setApiKeyVisible] = useState(false);
+  const langfuseRequestedRef = useRef(false);
+  if (capabilityAction === "enable:langfuse") {
+    langfuseRequestedRef.current = true;
+  } else if (capabilityAction) {
+    langfuseRequestedRef.current = false;
+  } else if (!capabilityError) {
+    langfuseRequestedRef.current = false;
+  }
+  const capabilityErrorOwner = getNanobotFeatureErrorOwner();
+  const langfuseCapabilityError = capabilityError
+    && (capabilityErrorOwner === "langfuse" || (capabilityErrorOwner === null && langfuseRequestedRef.current))
+    ? capabilityError
+    : null;
+  const observabilityError = runtimeConfig.errors.observability || null;
+
   useEffect(() => {
-    if (!apiService) return;
-    setApiHost(settings.api?.host ?? apiService.host);
-    setApiPort(settings.api?.port ?? apiService.port);
-    setApiKey("");
-    setApiKeyVisible(false);
-  }, [apiService, settings.api?.host, settings.api?.port]);
-  const apiNetworkAccess = !isLoopbackHost(apiHost);
-  const apiMissingNetworkKey = apiNetworkAccess && !apiKey.trim() && !apiDefaults.api_key_hint;
+    if (!langfuseCapabilityError || !showToast) return;
+    const handle = showToast({
+      tone: "error",
+      message: langfuseCapabilityError,
+      dedupeKey: "settings:runtime:langfuse:install",
+      action: {
+        label: t("common.retry"),
+        run: () => {
+          langfuseRequestedRef.current = true;
+          onInstallCapability("langfuse");
+        },
+      },
+    });
+    return () => handle.dismiss();
+  }, [langfuseCapabilityError, onInstallCapability, showToast, t]);
+
+  useEffect(() => {
+    if (!observabilityError || !showToast) return;
+    const handle = showToast({
+      tone: "error",
+      message: observabilityError,
+      dedupeKey: "settings:runtime:observability",
+    });
+    return () => handle.dismiss();
+  }, [observabilityError, showToast]);
+
   const engineState = isRestarting
     ? tx("settings.values.restartingEngine", "Restarting")
     : settings.apply_state?.status === "pending"
       ? tx("settings.values.pending", "Pending")
       : tx("settings.values.ready", "Ready");
+  const copyExportedPath = (exportedPath: string) => {
+    void copyTextToClipboard(exportedPath).then((copied) => {
+      if (!showToast) return;
+      if (copied) {
+        showToast({
+          tone: "success",
+          message: tx("fileActions.copied", "Copied"),
+          dedupeKey: "settings:runtime:diagnostics:copy",
+        });
+      } else {
+        showToast({
+          tone: "error",
+          message: tx("fileActions.failed", "Could not copy. Please try again."),
+          dedupeKey: "settings:runtime:diagnostics:copy",
+          action: {
+            label: t("common.retry"),
+            run: () => copyExportedPath(exportedPath),
+          },
+        });
+      }
+    });
+  };
   const runHostAction = async (
     target: "logs" | "diagnostics",
     action: (() => Promise<string | void>) | undefined,
-    successMessage: (result: string | void) => string,
+    buildSuccessNotice: (result: string | void) => {
+      message: string;
+      action?: { label: string; run: () => void };
+    },
     failureMessage: string,
   ) => {
+    const attempt = beginHostAction();
     if (!action) {
-      setHostActionMessage({
-        target,
+      attempt.show?.({
+        tone: "error",
         message: tx(
           "settings.status.hostApiUnavailable",
           "These actions are only available in the desktop app.",
         ),
+        dedupeKey: `settings:runtime:${target}`,
       });
       return;
     }
     setHostActionBusy(target);
-    setHostActionMessage(null);
     try {
       const result = await action();
-      setHostActionMessage({ target, message: successMessage(result) });
+      if (!attempt.current()) return;
+      const notice = buildSuccessNotice(result);
+      attempt.show?.({
+        tone: "success",
+        message: notice.message,
+        action: notice.action,
+        dedupeKey: `settings:runtime:${target}`,
+      });
     } catch {
-      setHostActionMessage({ target, message: failureMessage });
+      if (!attempt.current()) return;
+      attempt.show?.({
+        tone: "error",
+        message: failureMessage,
+        dedupeKey: `settings:runtime:${target}`,
+        action: {
+          label: t("common.retry"),
+          run: () => void runHostAction(target, action, buildSuccessNotice, failureMessage),
+        },
+      });
     } finally {
       setHostActionBusy(null);
     }
@@ -138,12 +204,7 @@ export function RuntimeSettings({
           <SettingsGroup>
             <ReadOnlyRow title={tx("settings.rows.engine", "Engine")} value={engineState} />
             {settings.runtime_capabilities?.can_open_logs ? (
-              <SettingsRow
-                title={tx("settings.rows.logs", "Logs")}
-                description={
-                  hostActionMessage?.target === "logs" ? hostActionMessage.message : undefined
-                }
-              >
+              <SettingsRow title={tx("settings.rows.logs", "Logs")}>
                 <Button
                   size="sm"
                   variant="outline"
@@ -151,7 +212,7 @@ export function RuntimeSettings({
                     void runHostAction(
                       "logs",
                       openLogs,
-                      () => tx("settings.status.logsOpened", "Opened logs folder."),
+                      () => ({ message: tx("settings.status.logsOpened", "Opened logs folder.") }),
                       tx("settings.status.logsOpenFailed", "Could not open logs folder."),
                     )
                   }
@@ -165,30 +226,29 @@ export function RuntimeSettings({
               </SettingsRow>
             ) : null}
             {settings.runtime_capabilities?.can_export_diagnostics ? (
-              <SettingsRow
-                title={tx("settings.rows.diagnostics", "Diagnostics")}
-                description={
-                  hostActionMessage?.target === "diagnostics"
-                    ? hostActionMessage.message
-                    : diagnosticsPath || undefined
-                }
-              >
+              <SettingsRow title={tx("settings.rows.diagnostics", "Diagnostics")}>
                 <Button
                   size="sm"
                   variant="outline"
                   onClick={() =>
                     void runHostAction(
                       "diagnostics",
-                      exportDiagnostics ? async () => {
-                        const path = await exportDiagnostics();
-                        setDiagnosticsPath(path);
-                        return path;
-                      } : undefined,
-                      (path) =>
-                        t("settings.status.diagnosticsExported", {
-                          path: String(path ?? ""),
-                          defaultValue: "Diagnostics exported to {{path}}.",
-                        }),
+                      exportDiagnostics,
+                      (path) => {
+                        const exportedPath = String(path ?? "").trim();
+                        return {
+                          message: t("settings.status.diagnosticsExported", {
+                            path: exportedPath,
+                            defaultValue: "Diagnostics exported to {{path}}.",
+                          }),
+                          action: exportedPath
+                            ? {
+                                label: tx("settings.actions.copyPath", "Copy path"),
+                                run: () => copyExportedPath(exportedPath),
+                              }
+                            : undefined,
+                        };
+                      },
                       tx("settings.status.diagnosticsExportFailed", "Could not export diagnostics."),
                     )
                   }
@@ -206,158 +266,73 @@ export function RuntimeSettings({
       ) : null}
 
       <section>
-        <SettingsSectionTitle>{tx("settings.api.title", "API server")}</SettingsSectionTitle>
-        <SettingsGroup>
-          <SettingsRow
-            title={tx("settings.api.openaiCompatible", "OpenAI-compatible API")}
-            description={
-              apiServiceError
-                ? apiServiceError
-                : apiDefaults.running
-                  ? apiDefaults.endpoint
-                  : undefined
-            }
-          >
-            <div className="flex items-center justify-end gap-2">
-              <StatusPill tone={apiDefaults.running ? "success" : "neutral"}>
-                {apiServiceLoading
-                  ? tx("settings.values.checking", "Checking")
-                  : apiDefaults.running
-                    ? tx("settings.values.running", "Running")
-                    : tx("settings.values.off", "Off")}
-              </StatusPill>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={apiServiceLoading || apiServiceAction !== null || apiMissingNetworkKey}
-                onClick={() =>
-                  onApiServiceAction(
-                    apiDefaults.running ? "stop" : "start",
-                    apiDefaults.running
-                      ? undefined
-                      : {
-                          host: apiHost,
-                          port: apiPort,
-                          timeout: settings.api?.timeout ?? apiDefaults.timeout,
-                          apiKey: apiKey.trim() || undefined,
-                        },
-                  )
-                }
-                className="rounded-full"
-              >
-                {apiServiceAction ? (
-                  <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden />
-                ) : apiDefaults.running ? (
-                  <PauseCircle className="mr-1.5 h-3.5 w-3.5" aria-hidden />
-                ) : (
-                  <PlayCircle className="mr-1.5 h-3.5 w-3.5" aria-hidden />
-                )}
-                {apiServiceAction === "start"
-                  ? tx("settings.api.starting", "Starting...")
-                  : apiServiceAction === "stop"
-                    ? tx("settings.api.stopping", "Stopping...")
-                    : apiDefaults.running
-                      ? tx("settings.api.stop", "Stop")
-                      : tx("settings.api.start", "Start API server")}
-              </Button>
-            </div>
-          </SettingsRow>
-          {!apiDefaults.running ? (
-            <>
-              <SettingsRow
-                title={tx("settings.api.access", "Access")}
-                description={
-                  apiNetworkAccess
-                    ? tx("settings.api.networkHelp", "Other devices can connect; an API key is required.")
-                    : tx("settings.api.localHelp", "Only this device can connect.")
-                }
-              >
-                <SegmentedControl
-                  value={apiNetworkAccess ? "network" : "local"}
-                  options={[
-                    { value: "local", label: tx("settings.api.thisDevice", "This device") },
-                    { value: "network", label: tx("settings.api.localNetwork", "Local network") },
-                  ]}
-                  onChange={(value) => setApiHost(value === "network" ? "0.0.0.0" : "127.0.0.1")}
-                />
-              </SettingsRow>
-              <SettingsRow title={tx("settings.api.port", "Port")}>
-                <NumberInput value={apiPort} min={1} max={65535} onChange={setApiPort} />
-              </SettingsRow>
-              <SettingsRow
-                  title={tx("settings.api.apiKey", "API key")}
-                  description={
-                    apiMissingNetworkKey
-                      ? tx("settings.api.apiKeyRequired", "Required before exposing the API to your network.")
-                      : tx("settings.api.apiKeyHelp", "Clients send this as a Bearer token.")
-                  }
-                >
-                  <div className="relative w-full">
-                    <Input
-                      type={apiKeyVisible ? "text" : "password"}
-                      value={apiKey}
-                      onChange={(event) => setApiKey(event.target.value)}
-                      placeholder={apiDefaults.api_key_hint ?? tx("settings.api.apiKeyPlaceholder", "Enter an API key")}
-                      className="h-9 rounded-full pr-10 text-[13px]"
-                    />
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon"
-                      onClick={() => setApiKeyVisible((visible) => !visible)}
-                      aria-label={apiKeyVisible ? tx("settings.byok.hideApiKey", "Hide API key") : tx("settings.byok.showApiKey", "Show API key")}
-                      className="absolute right-1 top-1/2 h-7 w-7 -translate-y-1/2 rounded-full"
-                    >
-                      {apiKeyVisible ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                    </Button>
-                  </div>
-              </SettingsRow>
-            </>
-          ) : null}
-        </SettingsGroup>
-      </section>
-
-      <section>
         <SettingsSectionTitle>{tx("settings.observability.title", "Observability")}</SettingsSectionTitle>
         <SettingsGroup>
           <SettingsRow
+            targetId="runtime-agents.defaults.langfuse_enabled"
             title="Langfuse"
             description={
               settings.observability?.configured
-                ? undefined
+                ? t("settings.observability.configured")
                 : tx(
                     "settings.observability.environment",
                     "Set LANGFUSE_SECRET_KEY and LANGFUSE_PUBLIC_KEY, then restart nanobot.",
                   )
             }
           >
-            {capabilitiesLoading ? (
-              <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" aria-hidden />
-            ) : langfuseFeature?.installed ? (
-              <StatusPill tone={settings.observability?.configured ? "success" : "neutral"}>
-                {settings.observability?.configured
-                  ? tx("settings.values.ready", "Ready")
-                  : tx("settings.values.needsSetup", "Needs setup")}
-              </StatusPill>
-            ) : (
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={capabilityAction === "enable:langfuse"}
-                onClick={() => onInstallCapability("langfuse")}
-                className="rounded-full"
-              >
-                {capabilityAction === "enable:langfuse" ? (
-                  <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden />
-                ) : null}
-                {capabilityAction === "enable:langfuse"
-                  ? tx("settings.capabilities.installing", "Installing required packages…")
-                  : tx("settings.observability.enable", "Enable tracing support")}
-              </Button>
-            )}
+            <BlurMorph
+              contentKey={
+                capabilitiesLoading
+                  ? "loading"
+                  : langfuseFeature?.installed
+                    ? settings.observability?.configured
+                      ? "configured"
+                      : "needs-setup"
+                    : capabilityAction === "enable:langfuse"
+                      ? "installing"
+                      : "install"
+              }
+              inline
+            >
+              {capabilitiesLoading ? (
+                <LoadingRing className="h-4 w-4 text-muted-foreground" />
+              ) : langfuseFeature?.installed ? (
+                <StatusPill tone={settings.observability?.configured ? "success" : "neutral"}>
+                  {settings.observability?.configured
+                    ? t("settings.values.configured")
+                    : tx("settings.values.needsSetup", "Needs setup")}
+                </StatusPill>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={capabilityAction === "enable:langfuse"}
+                  onClick={() => {
+                    langfuseRequestedRef.current = true;
+                    onInstallCapability("langfuse");
+                  }}
+                  className="rounded-full"
+                >
+                  {capabilityAction === "enable:langfuse" ? (
+                    <LoadingRing className="mr-1.5 h-3.5 w-3.5" />
+                  ) : null}
+                  {capabilityAction === "enable:langfuse"
+                    ? tx("settings.capabilities.installing", "Installing required packages…")
+                    : t("settings.observability.install")}
+                </Button>
+              )}
+            </BlurMorph>
+            <span className="ms-3 inline-flex">
+              <ToggleButton
+                id="runtime-agents.defaults.langfuse_enabled"
+                label={t("settings.observability.allow")}
+                checked={runtimeConfig.value(LANGFUSE_TRACING_FIELD.path) === true}
+                disabled={!settings.runtime_config || isRestarting || runtimeConfig.saving === LANGFUSE_TRACING_FIELD.group}
+                onChange={(enabled) => runtimeConfig.change(LANGFUSE_TRACING_FIELD, enabled)}
+              />
+            </span>
           </SettingsRow>
         </SettingsGroup>
-        {capabilityError ? <p className="mt-2 text-[12px] text-destructive">{capabilityError}</p> : null}
       </section>
 
       <section>
@@ -365,11 +340,12 @@ export function RuntimeSettings({
         <SettingsGroup>
           {!isNativeHost ? (
             <ReadOnlyRow
+              targetId="runtime:gateway"
               title={tx("settings.rows.gateway", "Gateway")}
               value={`${settings.runtime.gateway_host}:${settings.runtime.gateway_port}`}
             />
           ) : null}
-          <ReadOnlyRow title={t("settings.rows.configPath")} value={settings.runtime.config_path} />
+          <ReadOnlyRow targetId="runtime:config-path" title={t("settings.rows.configPath")} value={settings.runtime.config_path} />
           {!settings.runtime_config ? (
             <ReadOnlyRow title={tx("settings.rows.workspacePath", "Default workspace")} value={settings.runtime.workspace_path} />
           ) : null}
@@ -381,7 +357,7 @@ export function RuntimeSettings({
               title={t("settings.rows.restart")}
               description={
                 requiresRestartPending
-                  ? tx("settings.status.savedRestartApply", "Saved. Restart to apply changes.")
+                  ? tx("settings.status.savedRestartApply", "Changes take effect after restart")
                   : undefined
               }
             >
@@ -393,7 +369,7 @@ export function RuntimeSettings({
                 className="rounded-full"
               >
                 {isRestarting ? (
-                  <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden />
+                  <LoadingRing className="mr-1.5 h-3.5 w-3.5" />
                 ) : (
                   <RotateCcw className="mr-1.5 h-3.5 w-3.5" aria-hidden />
                 )}

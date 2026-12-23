@@ -1,9 +1,8 @@
-"""Tests for MCP HTTP probe guard (prevents event-loop crash on unreachable servers)."""
 from __future__ import annotations
 
 import asyncio
 import socket
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 from urllib.request import getproxies_environment
 
 import httpx
@@ -13,7 +12,7 @@ from nanobot.agent.tools import mcp as mcp_mod
 from nanobot.agent.tools.mcp import _probe_http_url, connect_mcp_servers
 from nanobot.agent.tools.registry import ToolRegistry
 from nanobot.config.schema import MCPServerConfig
-from nanobot.security.network import configure_ssrf_whitelist
+from nanobot.security.network import ProxyRoutes, configure_ssrf_whitelist
 
 _PROXY_ENV_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 
@@ -22,18 +21,15 @@ _PROXY_ENV_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "http
 def _clear_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in (*_PROXY_ENV_VARS, "NO_PROXY", "no_proxy"):
         monkeypatch.delenv(name, raising=False)
-    # getproxies() falls back to OS-level proxy settings (e.g. the Windows
-    # registry) when no environment variables are set; keep tests hermetic.
     monkeypatch.setattr("nanobot.security.network.getproxies", getproxies_environment)
 
 
-# ---------------------------------------------------------------------------
-# _probe_http_url unit tests
-# ---------------------------------------------------------------------------
+def _make_http_cfg(url: str, transport: str = "streamableHttp"):
+    return MCPServerConfig(type=transport, url=url)
+
 
 @pytest.mark.asyncio
-async def test_probe_returns_true_for_open_port(tmp_path):
-    """Start a trivial TCP server, probe should return True."""
+async def test_probe_http_url_connectivity_and_failover(monkeypatch: pytest.MonkeyPatch):
     async def _close_connection(_reader, writer):
         writer.close()
         await writer.wait_closed()
@@ -48,61 +44,26 @@ async def test_probe_returns_true_for_open_port(tmp_path):
         server.close()
         await server.wait_closed()
 
+    for url, expected_port in (
+        ("http://unreachable-host.test/mcp", 80),
+        ("http://unreachable-host.test:19999/mcp", 19999),
+    ):
+        attempts: list[tuple[str, int]] = []
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                "nanobot.agent.tools.mcp.resolve_url_target",
+                lambda _url, **_kwargs: (True, "", ("93.184.216.34",)),
+            )
 
-@pytest.mark.asyncio
-async def test_probe_returns_false_for_closed_port():
-    """Port 19999 is almost certainly not listening."""
-    assert await _probe_http_url("http://127.0.0.1:19999/mcp") is False
+            async def _refused(host: str, port: int, _attempts=attempts):
+                _attempts.append((host, port))
+                raise ConnectionRefusedError
 
+            mp.setattr("nanobot.agent.tools.mcp.asyncio.open_connection", _refused)
+            assert await _probe_http_url(url) is False, f"expected False for {url}"
+            assert attempts == [("93.184.216.34", expected_port)]
 
-@pytest.mark.asyncio
-async def test_probe_uses_default_port_for_http(monkeypatch: pytest.MonkeyPatch):
-    """When no port is present, probe the validated address on port 80."""
-    attempts: list[tuple[str, int]] = []
-
-    monkeypatch.setattr(
-        "nanobot.agent.tools.mcp.resolve_url_target",
-        lambda _url: (True, "", ("93.184.216.34",)),
-    )
-
-    async def _open_connection(host: str, port: int):
-        attempts.append((host, port))
-        raise ConnectionRefusedError
-
-    monkeypatch.setattr("nanobot.agent.tools.mcp.asyncio.open_connection", _open_connection)
-
-    assert await _probe_http_url("http://unreachable-host.test/mcp") is False
-    assert attempts == [("93.184.216.34", 80)]
-
-
-@pytest.mark.asyncio
-async def test_probe_rejects_public_name_resolving_to_loopback():
-    def _resolver(hostname, port, family=0, type_=0):
-        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 0))]
-
-    with patch("nanobot.security.network.socket.getaddrinfo", _resolver):
-        assert await _probe_http_url("http://example.com:8765/mcp") is False
-
-
-@pytest.mark.asyncio
-async def test_probe_skips_direct_tcp_when_global_proxy_env_is_set(monkeypatch):
-    def _resolver(hostname, port, family=0, type_=0):
-        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 0))]
-
-    async def _open_connection(*args, **kwargs):
-        raise AssertionError("global proxy env should skip direct TCP probe")
-
-    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:8080")
-    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,::1")
-    monkeypatch.setattr("nanobot.agent.tools.mcp.asyncio.open_connection", _open_connection)
-
-    with patch("nanobot.security.network.socket.getaddrinfo", _resolver):
-        assert await _probe_http_url("https://mcp.example.com/mcp") is True
-
-
-@pytest.mark.asyncio
-async def test_probe_tries_next_validated_ip_when_first_is_unreachable(monkeypatch):
-    attempts: list[tuple[str, int]] = []
+    failover_attempts: list[tuple[str, int]] = []
 
     class FakeWriter:
         def close(self):
@@ -111,128 +72,88 @@ async def test_probe_tries_next_validated_ip_when_first_is_unreachable(monkeypat
         async def wait_closed(self):
             return None
 
-    def _resolver(hostname, port, family=0, type_=0):
+    def _multi_resolver(hostname, port, family=0, type_=0):
         return [
             (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 0)),
             (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.35", 0)),
         ]
 
-    async def _open_connection(host: str, port: int):
-        attempts.append((host, port))
+    async def _failover_open(host: str, port: int):
+        failover_attempts.append((host, port))
         if host == "93.184.216.34":
             raise OSError("first address unreachable")
         return object(), FakeWriter()
 
-    monkeypatch.setattr("nanobot.security.network.socket.getaddrinfo", _resolver)
-    monkeypatch.setattr("nanobot.agent.tools.mcp.asyncio.open_connection", _open_connection)
-
-    assert await _probe_http_url("http://mcp.example:8765/mcp") is True
-    assert attempts == [
-        ("93.184.216.34", 8765),
-        ("93.184.216.35", 8765),
-    ]
-
-
-# ---------------------------------------------------------------------------
-# connect_mcp_servers skips unreachable HTTP servers
-# ---------------------------------------------------------------------------
-
-def _make_http_cfg(url: str, transport: str = "streamableHttp"):
-    cfg = MagicMock()
-    cfg.type = transport
-    cfg.url = url
-    cfg.command = None
-    cfg.args = []
-    cfg.env = {}
-    cfg.headers = None
-    cfg.tool_timeout = 30
-    cfg.enabled_tools = ["*"]
-    return cfg
+    with monkeypatch.context() as mp:
+        mp.setattr("nanobot.security.network.socket.getaddrinfo", _multi_resolver)
+        mp.setattr("nanobot.agent.tools.mcp.asyncio.open_connection", _failover_open)
+        assert await _probe_http_url("http://mcp.example:8765/mcp") is True
+        assert failover_attempts == [
+            ("93.184.216.34", 8765),
+            ("93.184.216.35", 8765),
+        ]
 
 
 @pytest.mark.asyncio
-async def test_connect_skips_unreachable_streamable_http():
-    """Unreachable streamableHttp server should be skipped with a warning, no crash."""
-    async def _unreachable(_url: str) -> bool:
-        return False
+async def test_probe_http_url_ssrf_and_proxy_handling(monkeypatch: pytest.MonkeyPatch):
+    def _loopback_resolver(hostname, port, family=0, type_=0):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 0))]
 
-    registry = ToolRegistry()
-    servers = {"dead": _make_http_cfg("http://93.184.216.34:19999/mcp")}
-    with patch("nanobot.agent.tools.mcp._probe_http_url", _unreachable):
-        stacks = await connect_mcp_servers(servers, registry)
-    assert stacks == {}
-    assert len(registry._tools) == 0
+    for proxy in (None, "http://shared-proxy.example:8080"):
+        with (
+            patch("nanobot.security.network.socket.getaddrinfo", _loopback_resolver),
+            patch("nanobot.agent.tools.mcp.asyncio.open_connection") as open_connection,
+        ):
+            assert await _probe_http_url("http://example.com:8765/mcp", routes=ProxyRoutes(proxy)) is False
+        open_connection.assert_not_called()
+
+    def _public_resolver(hostname, port, family=0, type_=0):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 0))]
+
+    async def _unexpected_open(*args, **kwargs):
+        raise AssertionError("global proxy env should skip direct TCP probe")
+
+    with monkeypatch.context() as mp:
+        mp.setenv("HTTPS_PROXY", "http://proxy.example:8080")
+        mp.setenv("NO_PROXY", "localhost,127.0.0.1,::1")
+        mp.setattr("nanobot.agent.tools.mcp.asyncio.open_connection", _unexpected_open)
+        with patch("nanobot.security.network.socket.getaddrinfo", _public_resolver):
+            assert await _probe_http_url("https://mcp.example.com/mcp") is True
+
+    url = "https://mcp.example.com/mcp"
+    monkeypatch.setenv("HTTPS_PROXY", "http://env-proxy.example:8080")
+    with (
+        patch.object(socket, "getaddrinfo", side_effect=socket.gaierror),
+        patch("nanobot.agent.tools.mcp.asyncio.open_connection") as open_connection,
+    ):
+        assert await _probe_http_url(url)
+        monkeypatch.setenv("NO_PROXY", "mcp.example.com")
+        assert not await _probe_http_url(url)
+        assert not await _probe_http_url(url, routes=ProxyRoutes("http://shared-proxy.example:8080"))
+        monkeypatch.setenv("NO_PROXY", "example.com:443")
+        assert not await _probe_http_url(url)
+        assert await _probe_http_url("https://mcp.example.com:8443/mcp")
+    open_connection.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_connect_skips_unreachable_sse():
-    """Unreachable SSE server should be skipped with a warning, no crash."""
-    async def _unreachable(_url: str) -> bool:
-        return False
-
-    registry = ToolRegistry()
-    servers = {"dead": _make_http_cfg("http://93.184.216.34:19999/sse", transport="sse")}
-    with patch("nanobot.agent.tools.mcp._probe_http_url", _unreachable):
-        stacks = await connect_mcp_servers(servers, registry)
-    assert stacks == {}
-    assert len(registry._tools) == 0
-
-
-@pytest.mark.asyncio
-async def test_connect_isolates_streamable_http_status_failure(
+async def test_connect_mcp_servers_probe_skip_and_error_isolation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A reachable endpoint returning HTTP 530 must not poison the event loop."""
-    async def _reachable(_url: str) -> bool:
-        return True
+    async def _unreachable(_url: str, *, routes: ProxyRoutes) -> bool:
+        return False
 
-    def _return_http_530(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(530, text="cloudflare error 1033", request=request)
-
-    monkeypatch.setattr(mcp_mod, "validate_url_target", lambda _url: (True, ""))
-    monkeypatch.setattr(mcp_mod, "_probe_http_url", _reachable)
-    monkeypatch.setattr(
-        mcp_mod,
-        "PinnedDNSAsyncTransport",
-        lambda: httpx.MockTransport(_return_http_530),
-    )
-
-    loop = asyncio.get_running_loop()
-    previous_exception_handler = loop.get_exception_handler()
-    unhandled: list[BaseException] = []
-
-    def _capture_unhandled(_loop: asyncio.AbstractEventLoop, context: dict) -> None:
-        if isinstance(context.get("exception"), BaseException):
-            unhandled.append(context["exception"])
-
-    loop.set_exception_handler(_capture_unhandled)
-    try:
+    for url, transport in (
+        ("http://93.184.216.34:19999/mcp", "streamableHttp"),
+        ("http://93.184.216.34:19999/sse", "sse"),
+    ):
         registry = ToolRegistry()
-        stacks = await asyncio.wait_for(
-            connect_mcp_servers(
-                {
-                    "cloudflare": MCPServerConfig(
-                        type="streamableHttp",
-                        url="https://mcp.example.com/mcp",
-                    )
-                },
-                registry,
-            ),
-            timeout=5.0,
-        )
-        await asyncio.sleep(0)
+        servers = {"dead": _make_http_cfg(url, transport=transport)}
+        with patch("nanobot.agent.tools.mcp._probe_http_url", _unreachable):
+            stacks = await connect_mcp_servers(servers, registry)
+        assert stacks == {}, f"expected empty stacks for {transport}"
+        assert len(registry._tools) == 0
 
-        assert stacks == {}
-        assert registry.tool_names == []
-        assert unhandled == []
-        assert not any(task.get_name() == "mcp:cloudflare" for task in asyncio.all_tasks())
-    finally:
-        loop.set_exception_handler(previous_exception_handler)
-
-
-@pytest.mark.asyncio
-async def test_probe_not_called_for_stdio():
-    """stdio transport should not be probed — it spawns a local process."""
     called = False
     original_probe = _probe_http_url
 
@@ -242,16 +163,53 @@ async def test_probe_not_called_for_stdio():
         return await original_probe(url, **kw)
 
     with patch("nanobot.agent.tools.mcp._probe_http_url", _spy_probe):
-        cfg = MagicMock()
-        cfg.type = "stdio"
-        cfg.url = None
-        cfg.command = "nonexistent-command-xyz"
-        cfg.args = []
-        cfg.env = None
-        cfg.headers = None
-        cfg.tool_timeout = 30
-        cfg.enabled_tools = ["*"]
-        registry = ToolRegistry()
-        await connect_mcp_servers({"s": cfg}, registry)
-
+        cfg = MCPServerConfig(type="stdio", command="nonexistent-command-xyz")
+        await connect_mcp_servers({"s": cfg}, ToolRegistry())
     assert not called, "probe should not be called for stdio transport"
+
+    async def _reachable(_url: str, *, routes: ProxyRoutes) -> bool:
+        return True
+
+    def _return_http_530(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(530, text="cloudflare error 1033", request=request)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mcp_mod, "validate_url_target", lambda _url, **_kwargs: (True, ""))
+        mp.setattr(mcp_mod, "_probe_http_url", _reachable)
+        mp.setattr(
+            mcp_mod,
+            "PinnedDNSAsyncTransport",
+            lambda: httpx.MockTransport(_return_http_530),
+        )
+
+        loop = asyncio.get_running_loop()
+        previous_exception_handler = loop.get_exception_handler()
+        unhandled: list[BaseException] = []
+
+        def _capture_unhandled(_loop: asyncio.AbstractEventLoop, context: dict) -> None:
+            if isinstance(context.get("exception"), BaseException):
+                unhandled.append(context["exception"])
+
+        loop.set_exception_handler(_capture_unhandled)
+        try:
+            registry = ToolRegistry()
+            stacks = await asyncio.wait_for(
+                connect_mcp_servers(
+                    {
+                        "cloudflare": MCPServerConfig(
+                            type="streamableHttp",
+                            url="https://mcp.example.com/mcp",
+                        )
+                    },
+                    registry,
+                ),
+                timeout=5.0,
+            )
+            await asyncio.sleep(0)
+
+            assert stacks == {}
+            assert registry.tool_names == []
+            assert unhandled == []
+            assert not any(task.get_name() == "mcp:cloudflare" for task in asyncio.all_tasks())
+        finally:
+            loop.set_exception_handler(previous_exception_handler)

@@ -1,532 +1,97 @@
-import {
-  lazy,
-  Suspense,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
-import { ArrowRight, ChevronDown, Eye, EyeOff, Moon, ShieldCheck, Sun, X } from "lucide-react";
-import { Trans, useTranslation } from "react-i18next";
-import { channelUiPresentation } from "@/channel-plugins/registry";
-import { Sidebar } from "@/components/Sidebar";
-import { LanguageSwitcher } from "@/components/LanguageSwitcher";
-import { SidebarResizeHandle, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH } from "@/components/SidebarResizeHandle";
-import { matchSidebarShortcut } from "@/lib/sidebar-shortcuts";
-import type { SidebarDeleteItem } from "@/components/ChatList";
-import type { SettingsSectionKey } from "@/components/settings/SettingsView";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { LoadingRing } from "@/components/ui/loading-ring";
+import { useTranslation } from "react-i18next";
+import { ChannelPairingProvider } from "@/components/pairing/ChannelPairing";
+import { GatewayOfflineBanner } from "@/components/GatewayOfflineBanner";
+import { StarPrompt } from "@/components/StarPrompt";
+import { WorkspaceTopBar } from "@/components/session/WorkspaceTopBar";
+import { RemoteInstances } from "@/components/remote/RemoteInstances";
+import { useRemoteConnections } from "@/components/remote/remote-context";
+import { LazyRemoteConnectionsPage } from "@/components/remote/LazyRemoteConnectionsPage";
+import { isChannelChatAlias } from "@/lib/session-identity";
+import { invalidateToolsCatalog } from "@/lib/tools-catalog-cache";
+import { expireSettingsRevisits } from "@/lib/settings-revisits";
+import { StartupShell } from "@/components/StartupShell";
+import type { ComposerDraftStore } from "@/lib/composer-draft";
+import { QueuedGuidanceContext } from "@/lib/queued-guidance-presence";
+import { LazyThreadShell as ThreadShell, preloadThreadShell, preloadThreadViewport } from "@/components/thread/lazy-thread-shell";
 import { ThreadVisibilityContext } from "@/hooks/useThreadVisibility";
-import type { SettingsExitGuard } from "@/components/settings/contracts";
+import { defaultShellRoute, overviewShellRoute, readShellRoute, type ShellRoute } from "@/shell-route";
 import { PaneWorkbench } from "@/components/workbench/PaneWorkbench";
+import type { SubagentHandoffMessage } from "@/components/thread/SubagentTasks";
+import { transitionSession } from "@/components/thread/session-transition";
 import {
-  MAX_WORKBENCH_PANES,
-  addWorkbenchPane,
-  attachWorkbenchPane,
-  createWorkbenchTab,
-  detachWorkbenchPane,
-  dissolveWorkbenchTab,
-  orderWorkbenchTabs,
-  reconcileWorkbench,
-  renameWorkbenchTab,
-  setWorkbenchLayout,
-  setWorkbenchPaneLayoutOrder,
-  setWorkbenchSplitRatios,
-  workbenchTab,
-  workbenchTabForPane,
-  type WorkbenchState,
+  MAX_WORKBENCH_PANES, addWorkbenchPane, attachWorkbenchPane, createWorkbenchTab,
+  detachWorkbenchPane, dissolveWorkbenchTab, reconcileWorkbench, setWorkbenchLayout,
+  setWorkbenchPaneLayoutOrder, setWorkbenchSplitRatios, workbenchTab, workbenchTabForPane,
 } from "@/components/workbench/workbench-model";
-import { floatingSurfaceElevationClassName } from "@/components/ui/floating-surface";
-import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
-
-import { useSessions } from "@/hooks/useSessions";
+import {
+  PersistentToast, ThreadToastViewport, ToastProvider, useToast, type ToastNotice,
+} from "@/components/ui/toast";
+import { AutomationDeletionProvider } from "@/components/AutomationDeletion";
+import { useLocalGateway } from "@/hooks/useLocalGateway";
+import { useOptimisticArchive } from "@/hooks/useOptimisticArchive";
+import { useActiveDialogues, useDialogueFeed, type TemporaryDialogue } from "@/hooks/use-active-dialogues";
+import { useSessionAutomationCounts } from "@/hooks/useSessionAutomationCounts";
+import { useReconnectRuns } from "@/hooks/useReconnectRuns";
 import { useDeferredTitleRefresh } from "@/hooks/useDeferredTitleRefresh";
-import { useSidebarState } from "@/hooks/useSidebarState";
 import { useSkills } from "@/hooks/useSkills";
-import { useLogoFallback } from "@/hooks/useLogoFallback";
-import { usePageVisibility } from "@/hooks/usePageVisibility";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
-import type { SendAttachment, SendOptions } from "@/hooks/useNanobotStream";
+import { useAppViewport } from "@/hooks/useAppViewport";
 import { ThemeProvider, useTheme } from "@/hooks/useTheme";
-import { logoFallbackUrls } from "@/lib/provider-brand";
+import { useReadingTypography } from "@/hooks/useReadingTypography";
 import { cn } from "@/lib/utils";
+import { channelPlatformLabel } from "@/channel-plugins/metadata";
 import {
-  BootstrapAuthRequiredError,
-  clearSavedSecret,
-  consumeUrlBootstrapSecret,
-  deriveWsUrl,
-  fetchBootstrap,
-  loadSavedSecret,
-  saveSecret,
-} from "@/lib/bootstrap";
-import { displayTitle, sortSessions } from "@/lib/chat-groups";
+  buildSessionIntelligence,
+  isChannelWorkspace,
+  type OverviewScope,
+  type ProjectWorkspaceGroup,
+} from "@/lib/session-intelligence";
 import { deriveTitle } from "@/lib/format";
-import { NanobotClient } from "@/lib/nanobot-client";
+import { BrowserNotifications, useBrowserNotificationLifecycle } from "@/components/BrowserNotifications";
 import { ClientProvider, useClient } from "@/providers/ClientProvider";
-import type {
-  BootstrapResponse,
-  ChatSummary,
-  RuntimeSurface,
-  PairingRequestInfo,
-  SessionAutomationJob,
-  SettingsPayload,
-  WorkspaceScopePayload,
-  WorkspacesPayload,
-} from "@/lib/types";
+import { BackgroundProvider } from "@/providers/BackgroundProvider";
+import { useVersionCheck } from "@/providers/VersionCheckProvider";
+import { useUpdateFlow } from "@/providers/UpdateFlowProvider";
+import type { ChatSummary, RuntimeSurface, WorkspaceScopePayload, WorkspacesPayload } from "@/lib/types";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Disclosure } from "@/components/ui/disclosure";
+import { fetchWorkbenchKeys, fetchWorkspaces } from "@/lib/endpoints/sessions";
+import type { SearchMessageTarget } from "@/lib/history-search";
+import { isManagedDesktopWindow, isNativeRuntime } from "@/lib/runtime";
+import { normalizeWorkspaceScope, scopeWithAccessMode } from "@/lib/workspace";
+import { deriveTemporaryChatTitle } from "@/lib/temporary-chat";
+import { useShellCatalog } from "@/components/shell/useShellCatalog";
+import { useShellLocation, useShellNavigation, SettingsView } from "@/components/shell/useShellNavigation";
+import { useThreadCaches } from "@/components/shell/useThreadCaches";
+import { useShellRename } from "@/components/shell/useShellRename";
+import { useShellSettings } from "@/components/shell/useShellSettings";
+import { useGatewayRestart } from "@/components/shell/useGatewayRestart";
+import { useSessionDeletion } from "@/components/shell/useSessionDeletion";
+import { useVisiblePanes } from "@/components/shell/useVisiblePanes";
+import { useShellShortcuts } from "@/components/shell/useShellShortcuts";
+import { lazyWithPreload } from "@/lib/lazy-with-preload";
+import { useChatCreation } from "@/components/shell/useChatCreation";
 import {
-  fetchPairingRequests,
-  fetchSettings,
-  fetchWorkspaces,
-  runPairingAction,
-} from "@/lib/api";
-import {
-  createRuntimeHost,
-  isNativeRuntime,
-  toRuntimeSurface,
-} from "@/lib/runtime";
-import { projectNameFromPath, scopeWithAccessMode } from "@/lib/workspace";
-import {
-  createTemporaryChatSession,
-  deriveTemporaryChatTitle,
-} from "@/lib/temporary-chat";
+  useTemporaryChatState, useTemporaryChatActions, useTemporaryChatDisconnect,
+} from "@/components/shell/useTemporaryChats";
 
-type BootState =
-  | { status: "loading" }
-  | { status: "error"; message: string }
-  | { status: "auth"; failed?: boolean }
-  | {
-      status: "ready";
-      client: NanobotClient;
-      token: string;
-      tokenExpiresAt: number | null;
-      modelName: string | null;
-      ingressLimits: BootstrapResponse["limits"] | null;
-      runtimeSurface: RuntimeSurface;
-    };
-
-const SIDEBAR_STORAGE_KEY = "nanobot-webui.sidebar";
 const SESSION_UPDATES_STORAGE_KEY = "nanobot-webui.sidebar.session-updates.v1";
-const LEGACY_COMPLETED_RUNS_STORAGE_KEY = "nanobot-webui.sidebar.completed-runs.v1";
-const RESTART_STARTED_KEY = "nanobot-webui.restartStartedAt";
-const RESTART_ROUTE_KEY = "nanobot-webui.restartRoute";
-const RESTART_ROUTE_TTL_MS = 5 * 60 * 1000;
-const SIDEBAR_WIDTH = 272;
-const SIDEBAR_WIDTH_STORAGE_KEY = "nanobot-webui.sidebar.width";
-const SIDEBAR_RAIL_WIDTH = 56;
-const MOBILE_SIDEBAR_WIDTH = `min(${SIDEBAR_WIDTH}px, calc(100vw - 0.75rem))`;
-const TOKEN_REFRESH_MARGIN_MS = 30_000;
-const TOKEN_REFRESH_MIN_DELAY_MS = 5_000;
-const PAIRING_POLL_INTERVAL_MS = 5_000;
-const PAIRING_IDLE_POLL_INTERVAL_MS = 15_000;
-const PAIRING_DISMISS_SNOOZE_MS = 30_000;
-type ShellView = "chat" | "settings" | "apps" | "automations" | "skills" | "channels";
-type ShellRoute = {
-  view: ShellView;
-  activeKey: string | null;
-  settingsSection: SettingsSectionKey;
-  temporary?: boolean;
-};
-const ThreadShell = lazy(() => import("@/components/thread/ThreadShell").then(
-  (module) => ({ default: module.ThreadShell }),
-));
-const loadSettingsView = () => import("@/components/settings/SettingsView");
-const SettingsView = lazy(async () => {
-  const module = await loadSettingsView();
-  return { default: module.SettingsView };
-});
-const SessionSearchDialog = lazy(async () => {
-  const module = await import("@/components/SessionSearchDialog");
-  return { default: module.SessionSearchDialog };
-});
-const DeleteConfirm = lazy(async () => {
-  const module = await import("@/components/DeleteConfirm");
-  return { default: module.DeleteConfirm };
-});
-const RenameChatDialog = lazy(async () => {
-  const module = await import("@/components/RenameChatDialog");
-  return { default: module.RenameChatDialog };
-});
 
-function SurfaceLoadingFallback({ label }: { label?: string }) {
-  const { t } = useTranslation();
-  return (
-    <div
-      aria-busy="true"
-      className="flex h-full w-full flex-col gap-5 px-5 py-8 sm:px-8 lg:px-12"
-    >
-      <span className="sr-only">{label ?? t("settings.status.loading")}</span>
-      <div className="h-4 w-20 animate-pulse rounded bg-muted/70 motion-reduce:animate-none" />
-      <div className="h-9 w-48 animate-pulse rounded bg-muted/70 motion-reduce:animate-none" />
-      <div className="mt-4 h-12 w-full max-w-3xl animate-pulse rounded-md bg-muted/55 motion-reduce:animate-none" />
-      <div className="h-28 w-full max-w-3xl animate-pulse rounded-md bg-muted/40 motion-reduce:animate-none" />
-    </div>
-  );
-}
-
-const SETTINGS_SECTION_KEYS: SettingsSectionKey[] = [
-  "capabilities",
-  "overview",
-  "about",
-  "appearance",
-  "models",
-  "image",
-  "voice",
-  "browser",
-  "channels",
-  "apps",
-  "automations",
-  "memory",
-  "skills",
-  "runtime",
-  "advanced",
-];
-
-function isSettingsSectionKey(value: string | null): value is SettingsSectionKey {
-  return SETTINGS_SECTION_KEYS.includes(value as SettingsSectionKey);
-}
-
-function defaultShellRoute(): ShellRoute {
-  return { view: "chat", activeKey: null, settingsSection: "overview" };
-}
-
-function shellViewForSettingsSection(section: SettingsSectionKey): ShellView {
-  if (section === "apps" || section === "automations" || section === "skills" || section === "channels") return section;
-  return "settings";
-}
-
-function fallbackRestartHash(hash: string): boolean {
-  return !hash || hash === "/" || hash === "/new";
-}
-
-function rememberRestartRoute(): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(RESTART_ROUTE_KEY, window.location.hash || "#/new");
-  } catch {
-    // ignore storage errors
-  }
-}
-
-function maybeRestoreRestartHash(hash: string): string {
-  if (typeof window === "undefined" || !fallbackRestartHash(hash)) return hash;
-  try {
-    const startedAt = Number(window.localStorage.getItem(RESTART_STARTED_KEY) ?? "0");
-    const storedHash = window.localStorage.getItem(RESTART_ROUTE_KEY);
-    if (!startedAt || !storedHash || Date.now() - startedAt > RESTART_ROUTE_TTL_MS) {
-      window.localStorage.removeItem(RESTART_ROUTE_KEY);
-      return hash;
-    }
-    window.localStorage.removeItem(RESTART_ROUTE_KEY);
-    const nextHash = storedHash.startsWith("#") ? storedHash : `#${storedHash}`;
-    window.history.replaceState(
-      null,
-      "",
-      `${window.location.pathname}${window.location.search}${nextHash}`,
-    );
-    return nextHash.slice(1);
-  } catch {
-    return hash;
-  }
-}
-
-function readShellRoute(): ShellRoute {
-  if (typeof window === "undefined") return defaultShellRoute();
-  const currentHash = window.location.hash.startsWith("#")
-    ? window.location.hash.slice(1)
-    : window.location.hash;
-  const hash = maybeRestoreRestartHash(currentHash);
-  if (!hash || hash === "/" || hash === "/new") return defaultShellRoute();
-
-  const [path, query = ""] = hash.split("?", 2);
-  const params = new URLSearchParams(query);
-  const rawSettingsSection = params.get("section");
-  const settingsSection = isSettingsSectionKey(rawSettingsSection)
-    ? rawSettingsSection
-    : "overview";
-  const activeKey = params.get("chat")?.trim() || null;
-
-  if (path === "/settings") {
-    return {
-      view: shellViewForSettingsSection(settingsSection),
-      activeKey,
-      settingsSection,
-    };
-  }
-  if (path === "/apps") {
-    return { view: "apps", activeKey, settingsSection: "apps" };
-  }
-  if (path === "/automations") {
-    return { view: "automations", activeKey, settingsSection: "automations" };
-  }
-  if (path === "/channels") {
-    return { view: "channels", activeKey, settingsSection: "channels" };
-  }
-  if (path === "/skills") {
-    return { view: "skills", activeKey, settingsSection: "skills" };
-  }
-  if (path.startsWith("/temporary/")) {
-    const encoded = path.slice("/temporary/".length);
-    try {
-      const chatId = decodeURIComponent(encoded).trim();
-      return chatId
-        ? {
-            view: "chat",
-            activeKey: `websocket:${chatId}`,
-            settingsSection: "overview",
-            temporary: true,
-          }
-        : defaultShellRoute();
-    } catch {
-      return defaultShellRoute();
-    }
-  }
-  if (path.startsWith("/chat/")) {
-    const encoded = path.slice("/chat/".length);
-    try {
-      const key = decodeURIComponent(encoded).trim();
-      return key
-        ? { view: "chat", activeKey: key, settingsSection: "overview" }
-        : defaultShellRoute();
-    } catch {
-      return defaultShellRoute();
-    }
-  }
-  return defaultShellRoute();
-}
-
-function shellRouteHash(route: ShellRoute): string {
-  if (route.view === "chat") {
-    if (route.temporary && route.activeKey?.startsWith("websocket:")) {
-      const chatId = route.activeKey.slice("websocket:".length);
-      return `#/temporary/${encodeURIComponent(chatId)}`;
-    }
-    return route.activeKey
-      ? `#/chat/${encodeURIComponent(route.activeKey)}`
-      : "#/new";
-  }
-  const params = new URLSearchParams();
-  if (route.activeKey) params.set("chat", route.activeKey);
-  if (route.view === "settings" && route.settingsSection !== "overview") {
-    params.set("section", route.settingsSection);
-  }
-  const query = params.toString();
-  return `#/${route.view}${query ? `?${query}` : ""}`;
-}
-
-function writeShellRoute(route: ShellRoute, replace = false): void {
-  if (typeof window === "undefined") return;
-  const nextHash = shellRouteHash(route);
-  if (window.location.hash === nextHash) return;
-  if (replace) {
-    window.history.replaceState(
-      null,
-      "",
-      `${window.location.pathname}${window.location.search}${nextHash}`,
-    );
-    return;
-  }
-  window.history.pushState(
-    null,
-    "",
-    `${window.location.pathname}${window.location.search}${nextHash}`,
-  );
-}
-
-function bootstrapTokenExpiresAt(expiresInSeconds: number): number {
-  return Date.now() + Math.max(0, expiresInSeconds) * 1000;
-}
-
-function tokenRefreshDelayMs(expiresAt: number): number {
-  const remaining = Math.max(0, expiresAt - Date.now());
-  const margin = Math.min(
-    TOKEN_REFRESH_MARGIN_MS,
-    Math.max(1_000, remaining / 2),
-  );
-  return Math.max(TOKEN_REFRESH_MIN_DELAY_MS, remaining - margin);
-}
-
-function AuthForm({
-  failed,
-  onSecret,
-}: {
-  failed: boolean;
-  onSecret: (secret: string) => void;
-}) {
-  const { t } = useTranslation();
-  const inputRef = useRef<HTMLInputElement>(null);
-  const [value, setValue] = useState("");
-  const [passwordVisible, setPasswordVisible] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [validationError, setValidationError] = useState<"required" | "invalid" | null>(
-    failed ? "invalid" : null,
-  );
-  const errorMessage = validationError ? t(`app.auth.${validationError}`) : null;
-
-  useEffect(() => {
-    if (!validationError) return;
-    const timeout = window.setTimeout(() => setValidationError(null), 3_000);
-    return () => window.clearTimeout(timeout);
-  }, [validationError]);
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const secret = value.trim();
-    if (!secret) {
-      setValue("");
-      setValidationError("required");
-      inputRef.current?.focus();
-      return;
-    }
-    setSubmitting(true);
-    onSecret(secret);
-  };
-
-  return (
-    <main className="flex h-full w-full flex-col overflow-y-auto bg-background">
-      <div className="mx-5 mt-5 shrink-0 self-end sm:mx-8">
-        <LanguageSwitcher className="h-8 min-w-0 gap-2 px-3 text-xs" />
-      </div>
-      <div className="flex flex-1 shrink-0 items-center justify-center px-6 pb-20 pt-8">
-        <section
-          aria-labelledby="webui-auth-title"
-          className="w-full max-w-xs"
-        >
-          <div className="text-center">
-            <img
-              src="/brand/nanobot_mark.svg"
-              alt=""
-              width={56}
-              height={56}
-              draggable={false}
-              className="mx-auto mb-5 h-14 w-14 select-none"
-            />
-            <h1 id="webui-auth-title" className="text-balance text-2xl font-semibold tracking-tight text-foreground sm:text-[1.75rem]">
-              {t("app.auth.title")}
-            </h1>
-          </div>
-          <form onSubmit={handleSubmit} className="mt-8">
-            <div className="relative">
-              <Input
-                ref={inputRef}
-                id="webui-access-password"
-                name="webui-access-password"
-                aria-label={t("app.auth.label")}
-                type={passwordVisible ? "text" : "password"}
-                autoComplete="current-password"
-                value={value}
-                onChange={(e) => {
-                  setValue(e.target.value);
-                  setValidationError(null);
-                }}
-                disabled={submitting}
-                aria-invalid={validationError ? true : undefined}
-                aria-describedby={validationError ? "webui-auth-error" : undefined}
-                placeholder={errorMessage ?? undefined}
-                className={cn(
-                  "h-12 rounded-full border-foreground/15 bg-muted/30 px-4 pr-24 text-base",
-                  validationError && "placeholder:text-[13px] placeholder:text-red-600 dark:placeholder:text-red-400",
-                )}
-                autoFocus
-              />
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                disabled={submitting}
-                aria-label={t(
-                  passwordVisible ? "app.auth.hidePassword" : "app.auth.showPassword",
-                )}
-                aria-controls="webui-access-password"
-                onClick={() => setPasswordVisible((visible) => !visible)}
-                className="absolute right-12 top-1/2 h-10 w-10 -translate-y-1/2 rounded-full text-muted-foreground hover:text-foreground"
-              >
-                {passwordVisible ? (
-                  <EyeOff className="h-4 w-4" strokeWidth={1.75} aria-hidden />
-                ) : (
-                  <Eye className="h-4 w-4" strokeWidth={1.75} aria-hidden />
-                )}
-              </Button>
-              <Button
-                type="submit"
-                variant="ghost"
-                size="icon"
-                disabled={submitting}
-                aria-label={t("app.auth.submit")}
-                title={t("app.auth.submit")}
-                className="absolute right-1 top-1/2 h-10 w-10 -translate-y-1/2 rounded-full"
-              >
-                <ArrowRight className="h-4 w-4" strokeWidth={1.75} aria-hidden />
-              </Button>
-            </div>
-            {errorMessage ? (
-              <p id="webui-auth-error" role="alert" className="sr-only">
-                {errorMessage}
-              </p>
-            ) : null}
-          </form>
-          <Disclosure
-            className="mt-4"
-            summaryClassName="flex min-h-11 items-center justify-center gap-1.5 rounded-compact text-[13px] text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
-            contentClassName="rounded-control bg-muted/50 p-4 text-sm leading-6 text-muted-foreground"
-            summary={(
-              <>
-                <span>{t("app.auth.helpTitle")}</span>
-                <ChevronDown className="h-3.5 w-3.5 shrink-0 transition-transform group-data-[state=open]/disclosure:rotate-180 motion-reduce:transition-none" strokeWidth={1.5} aria-hidden />
-              </>
-            )}
-          >
-            <p>{t("app.auth.helpConfig")}</p>
-            <code className="mt-2 block rounded-compact bg-background px-3 py-2 font-mono text-xs text-foreground [overflow-wrap:anywhere]">
-              ~/.nanobot/config.json
-            </code>
-            <p className="mt-4">{t("app.auth.helpSecret")}</p>
-            <code className="mt-2 block rounded-compact bg-background px-3 py-2 font-mono text-xs text-foreground [overflow-wrap:anywhere]">
-              channels.websocket.tokenIssueSecret
-            </code>
-            <p className="mt-3">
-              <Trans
-                i18nKey="app.auth.helpFallback"
-                components={{ code: <code className="font-mono text-xs text-foreground [overflow-wrap:anywhere]" /> }}
-              />
-            </p>
-          </Disclosure>
-        </section>
-      </div>
-    </main>
-  );
-}
-
-function readSidebarWidth(): number {
-  try {
-    const width = Number(window.localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY));
-    return Number.isFinite(width) && width >= SIDEBAR_MIN_WIDTH
-      ? Math.min(SIDEBAR_MAX_WIDTH, width) : SIDEBAR_WIDTH;
-  } catch {
-    return SIDEBAR_WIDTH;
-  }
-}
-
-function readSidebarOpen(): boolean {
-  if (typeof window === "undefined") return true;
-  try {
-    const raw = window.localStorage.getItem(SIDEBAR_STORAGE_KEY);
-    if (raw === null) return true;
-    return raw === "1";
-  } catch {
-    return true;
-  }
-}
-
+const AuthForm = lazyWithPreload(() =>
+  import("@/components/shell/AuthForm").then(({ AuthForm: component }) => ({ default: component })),
+);
+export const preloadAuthForm = () => AuthForm.preload();
+export const MissionControlView = lazyWithPreload(() =>
+  import("@/components/session/MissionControlView").then(({ MissionControlView: component }) => ({ default: component })),
+);
+const SessionSearchDialog = lazyWithPreload(() =>
+  import("@/components/SessionSearchDialog").then(({ SessionSearchDialog: component }) => ({ default: component })),
+);
 function readSessionUpdateChatIds(): Set<string> {
   if (typeof window === "undefined") return new Set();
   try {
-    const raw =
-      window.localStorage.getItem(SESSION_UPDATES_STORAGE_KEY)
-      ?? window.localStorage.getItem(LEGACY_COMPLETED_RUNS_STORAGE_KEY);
+    const raw = window.localStorage.getItem(SESSION_UPDATES_STORAGE_KEY);
     const parsed = raw ? JSON.parse(raw) : [];
     if (!Array.isArray(parsed)) return new Set();
     return new Set(parsed.filter((item): item is string => typeof item === "string"));
@@ -546,839 +111,277 @@ function writeSessionUpdateChatIds(chatIds: Set<string>): void {
   }
 }
 
-function normalizeWorkspaceScope(scope: WorkspaceScopePayload): WorkspaceScopePayload {
-  const accessMode = scope.access_mode === "restricted" ? "restricted" : "full";
-  return {
-    ...scope,
-    project_name: scope.project_name ?? projectNameFromPath(scope.project_path),
-    access_mode: accessMode,
-    restrict_to_workspace: accessMode === "restricted",
-  };
+function preloadShellRoute(route: ShellRoute) {
+  if (route.view === "chat" && !route.landing) {
+    const shellReady = preloadThreadShell();
+    if (route.activeKey) {
+      const viewportReady = preloadThreadViewport();
+      void Promise.all([shellReady, viewportReady]).then(() => {
+        window.setTimeout(() => {
+          void import("@/components/MarkdownTextRenderer").catch(() => {});
+        }, 0);
+      });
+    }
+  } else if (route.view === "overview" || route.landing) {
+    void preloadThreadShell();
+    void MissionControlView.preload();
+  } else if (route.view === "settings" || route.view === "apps" || route.view === "automations") {
+    void SettingsView.preload();
+  }
 }
 
-function isBootstrapAuthRequired(error: unknown): boolean {
-  if (error instanceof BootstrapAuthRequiredError) return true;
-  const msg = error instanceof Error ? error.message : String(error);
-  return msg.includes("HTTP 401") || msg.includes("HTTP 403");
-}
-
-function HostChrome({
-  rightAction,
-}: {
-  rightAction?: ReactNode;
-}) {
-  return (
-    <header className="host-drag-region pointer-events-none absolute inset-x-0 top-0 z-40 h-11 bg-transparent text-foreground/90">
-      {rightAction ? (
-        <div className="host-no-drag pointer-events-auto absolute right-3 top-2">
-          {rightAction}
-        </div>
-      ) : null}
-    </header>
-  );
-}
-
-function PairingCodePopup({
-  requests,
-  total,
-  busyCode,
-  error,
-  onApprove,
-  onDismiss,
-}: {
-  requests: PairingRequestInfo[];
-  total: number;
-  busyCode: string | null;
-  error: string | null;
-  onApprove: (code: string) => void;
-  onDismiss: (code: string) => void;
-}) {
-  const { t } = useTranslation();
-  const [value, setValue] = useState("");
-  const normalizedCode = normalizePairingCode(value);
-  const matchedRequest = useMemo(
-    () => requests.find((request) => request.code === normalizedCode) ?? null,
-    [normalizedCode, requests],
-  );
-  const firstRequest = requests[0] ?? null;
-  const displayRequest = matchedRequest ?? firstRequest;
-  const expires = formatPairingExpiry(firstRequest?.expires_in_seconds);
-  const isCompleteCode = normalizedCode.length === 9;
-  const showNoMatch = isCompleteCode && !matchedRequest && !busyCode;
-
-  useEffect(() => {
-    if (!matchedRequest || busyCode) return;
-    onApprove(matchedRequest.code);
-  }, [busyCode, matchedRequest, onApprove]);
-
-  useEffect(() => {
-    if (!requests.length) setValue("");
-  }, [requests.length]);
-
-  if (!firstRequest) return null;
-
-  return (
-    <div
-      role="dialog"
-      aria-live="polite"
-      aria-label={t("app.pairing.title", { defaultValue: "Pair a chat user" })}
-      className={cn(
-        "fixed right-4 top-[calc(0.75rem+env(safe-area-inset-top))] z-[70]",
-        "w-[min(calc(100vw-2rem),24rem)] rounded-modal",
-        floatingSurfaceElevationClassName,
-        "p-4",
-        "animate-in fade-in-0 slide-in-from-top-2 duration-200",
-      )}
-    >
-      <div className="flex items-start gap-3">
-        <PairingChannelBadge channel={displayRequest.channel} />
-        <div className="min-w-0 flex-1">
-          <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0">
-              <p className="text-[15px] font-semibold tracking-[-0.01em]">
-                {t("app.pairing.title", { defaultValue: "Pair a chat user" })}
-              </p>
-              <p className="mt-1 text-[13px] leading-5 text-muted-foreground">
-                {t("app.pairing.description", {
-                  defaultValue: "Enter the pairing code shown in the chat.",
-                })}
-              </p>
-            </div>
-            <button
-              type="button"
-              aria-label={t("common.close", { defaultValue: "Close" })}
-              onClick={() => onDismiss(firstRequest.code)}
-              className="rounded-full p-1 text-muted-foreground transition hover:bg-muted hover:text-foreground"
-            >
-              <X className="h-4 w-4" aria-hidden />
-            </button>
-          </div>
-
-          <label className="mt-4 block text-[12.5px] font-medium text-foreground">
-            {t("app.pairing.code", { defaultValue: "Pairing code" })}
-          </label>
-          <PairingCodeSlots
-            value={value}
-            disabled={Boolean(busyCode)}
-            matched={Boolean(matchedRequest)}
-            invalid={showNoMatch}
-            ariaLabel={t("app.pairing.code", { defaultValue: "Pairing code" })}
-            onChange={(next) => setValue(formatPairingCodeInput(next))}
-          />
-
-          <div className="mt-3 flex items-center justify-between gap-3 text-[12.5px] text-muted-foreground">
-            <span>
-              {matchedRequest
-                ? t("app.pairing.matched", {
-                    defaultValue: "Matched {{channel}}. Connecting...",
-                    channel: channelLabel(matchedRequest.channel),
-                  })
-                : t("app.pairing.expiresInline", {
-                    defaultValue: "Code expires {{expires}}.",
-                    expires,
-                  })}
-            </span>
-            {total > 1 ? (
-              <span className="shrink-0">
-                {t("app.pairing.queueCount", {
-                  defaultValue: "{{count}} pending",
-                  count: total,
-                })}
-              </span>
-            ) : null}
-          </div>
-
-          {showNoMatch ? (
-            <p className="mt-2 text-[12px] leading-5 text-destructive">
-              {t("app.pairing.noMatch", {
-                defaultValue: "No pending request matches this code.",
-              })}
-            </p>
-          ) : null}
-
-          {error ? (
-            <p className="mt-2 text-[12px] leading-5 text-destructive">{error}</p>
-          ) : null}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function PairingChannelBadge({ channel }: { channel: string }) {
-  const presentation = pairingChannelPresentation(channel);
-  const initials = presentation.initials;
-  const color = presentation.color;
-  const logoUrls = useMemo(
-    () => logoFallbackUrls(presentation?.logoUrl),
-    [presentation?.logoUrl],
-  );
-  const { logoUrl, onLogoError, onLogoLoad } = useLogoFallback(logoUrls);
-
-  return (
-    <div
-      className="mt-0.5 grid h-10 w-10 shrink-0 place-items-center overflow-hidden rounded-2xl border bg-background shadow-sm"
-      style={{
-        borderColor: `${color}30`,
-        boxShadow: `inset 0 0 0 1px ${color}14, 0 1px 2px rgba(15,23,42,0.06)`,
-      }}
-      aria-hidden
-    >
-      {logoUrl ? (
-        <img
-          src={logoUrl}
-          alt=""
-          decoding="async"
-          loading="lazy"
-          className="h-6 w-6 object-contain"
-          onLoad={onLogoLoad}
-          onError={onLogoError}
-        />
-      ) : presentation ? (
-        <span className="text-[11px] font-bold tracking-[-0.02em]" style={{ color }}>
-          {initials}
-        </span>
-      ) : (
-        <ShieldCheck className="h-5 w-5" style={{ color }} />
-      )}
-    </div>
-  );
-}
-
-function PairingCodeSlots({
-  value,
-  disabled,
-  matched,
-  invalid,
-  ariaLabel,
-  onChange,
-}: {
-  value: string;
-  disabled: boolean;
-  matched: boolean;
-  invalid: boolean;
-  ariaLabel: string;
-  onChange: (value: string) => void;
-}) {
-  const inputRef = useRef<HTMLInputElement>(null);
-  const [focused, setFocused] = useState(false);
-  const compact = compactPairingCode(value);
-  const activeIndex = Math.min(compact.length, 7);
-  const slots = Array.from({ length: 8 }, (_, index) => compact[index] ?? "");
-  const renderSlot = (char: string, index: number) => {
-    const highlighted = focused && index === activeIndex && !matched && !invalid;
-    return (
-      <div
-        key={index}
-        className={cn(
-          "grid h-10 w-7 place-items-center rounded-xl border",
-          "bg-background/80 font-mono text-[16px] font-semibold uppercase",
-          "text-foreground shadow-[0_1px_1px_rgba(15,23,42,0.04)] transition",
-          matched
-            ? "border-emerald-500/45 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-            : invalid
-              ? "border-destructive/55 bg-destructive/5 text-destructive"
-              : highlighted
-                ? "border-foreground/30 bg-background text-foreground"
-                : char
-                  ? "border-border/80 bg-background text-foreground"
-                  : "border-border/55 bg-muted/35 text-muted-foreground",
-        )}
-      >
-        {char || " "}
-      </div>
-    );
-  };
-
-  return (
-    <div
-      className={cn(
-        "relative mt-2 rounded-2xl border border-transparent p-1",
-        "transition duration-150",
-        focused && !disabled ? "border-ring/20 bg-muted/35" : "bg-transparent",
-      )}
-      onClick={() => inputRef.current?.focus()}
-    >
-      <input
-        ref={inputRef}
-        value={value}
-        aria-label={ariaLabel}
-        inputMode="text"
-        autoCapitalize="characters"
-        autoComplete="off"
-        autoCorrect="off"
-        spellCheck={false}
-        maxLength={9}
-        disabled={disabled}
-        onFocus={() => setFocused(true)}
-        onBlur={() => setFocused(false)}
-        onChange={(event) => onChange(event.target.value)}
-        className="absolute inset-0 z-10 h-full w-full cursor-text opacity-0 disabled:cursor-default"
-      />
-      <div className="pointer-events-none flex items-center gap-1.5">
-        {slots.slice(0, 4).map((char, index) => renderSlot(char, index))}
-        <div className="mx-0.5 h-px w-2.5 rounded-full bg-muted-foreground/35" />
-        {slots.slice(4).map((char, index) => renderSlot(char, index + 4))}
-      </div>
-    </div>
-  );
-}
-
-function compactPairingCode(raw: string): string {
-  return raw.replace(/[^a-zA-Z0-9]/g, "").slice(0, 8).toUpperCase();
-}
-
-function formatPairingCodeInput(raw: string): string {
-  const compact = compactPairingCode(raw);
-  if (compact.length <= 4) return compact;
-  return `${compact.slice(0, 4)}-${compact.slice(4)}`;
-}
-
-function normalizePairingCode(raw: string): string {
-  return formatPairingCodeInput(raw);
-}
-
-function pairingChannelKey(channel: string): string {
-  const raw = channel.trim().toLowerCase();
-  if (!raw) return "";
-  return raw.split(/[.:]/)[0] ?? raw;
-}
-
-function channelLabel(channel: string): string {
-  return pairingChannelPresentation(channel).label;
-}
-
-function pairingChannelPresentation(channel: string) {
-  const key = pairingChannelKey(channel);
-  const plugin = channelUiPresentation(key);
-  return {
-    label: plugin?.displayName ?? channel,
-    initials: plugin?.initials ?? channel.slice(0, 2).toUpperCase(),
-    color: plugin?.color ?? "#10B981",
-    logoUrl: plugin?.logoUrl,
-  };
-}
-
-function formatPairingExpiry(seconds: number | null | undefined): string {
-  if (seconds == null) return "soon";
-  if (seconds <= 0) return "expired";
-  if (seconds < 60) return `${seconds}s`;
-  return `${Math.ceil(seconds / 60)} min`;
-}
-
-function resolveRuntimeSurface(
-  surface: RuntimeSurface | null | undefined,
-  fallback: RuntimeSurface,
-): RuntimeSurface {
-  if (isNativeRuntime(surface)) return "native";
-  return surface ? toRuntimeSurface(surface) : fallback;
+function prefetchChat() {
+  preloadShellRoute(readShellRoute());
 }
 
 export default function App() {
+  useAppViewport();
+  useBrowserNotificationLifecycle();
+  useReadingTypography();
   const { t } = useTranslation();
-  const [state, setState] = useState<BootState>({ status: "loading" });
-  const bootstrapSecretRef = useRef("");
-
-  const refreshReadyClient = useCallback(
-    async (client: NanobotClient, fallbackSurface: RuntimeSurface) => {
-      const boot = await fetchBootstrap("", bootstrapSecretRef.current);
-      const url = deriveWsUrl(boot.ws_path, boot.token, boot.ws_url);
-      const runtimeSurface = resolveRuntimeSurface(boot.runtime_surface, fallbackSurface);
-      const runtimeHost = createRuntimeHost(runtimeSurface, boot.runtime_capabilities);
-      const tokenExpiresAt = boot.expires_in
-        ? bootstrapTokenExpiresAt(boot.expires_in)
-        : null;
-      if (runtimeHost.socketFactory) {
-        client.updateUrl(url, runtimeHost.socketFactory);
-      } else {
-        client.updateUrl(url);
-      }
-      client.updateMaxFrameBytes(boot.limits?.transport.max_frame_bytes);
-      setState((current) =>
-        current.status === "ready" && current.client === client
-          ? {
-              ...current,
-              token: boot.api_token ?? "",
-              tokenExpiresAt,
-              modelName: boot.model_name ?? current.modelName,
-              ingressLimits: boot.limits ?? current.ingressLimits,
-              runtimeSurface,
-            }
-          : current,
-      );
-      return { token: boot.api_token ?? "", url };
-    },
-    [],
-  );
-
-  const bootstrapWithSecret = useCallback(
-    (secret: string) => {
-      let cancelled = false;
-      (async () => {
-        setState({ status: "loading" });
-        try {
-          const boot = await fetchBootstrap("", secret);
-          if (cancelled) return;
-          if (secret) saveSecret(secret);
-          const url = deriveWsUrl(boot.ws_path, boot.token, boot.ws_url);
-          const runtimeSurface = resolveRuntimeSurface(boot.runtime_surface, "browser");
-          const runtimeHost = createRuntimeHost(runtimeSurface, boot.runtime_capabilities);
-          const client = new NanobotClient({
-            url,
-            maxFrameBytes: boot.limits?.transport.max_frame_bytes,
-            socketFactory: runtimeHost.socketFactory,
-            onReauth: async () => {
-              try {
-                const refreshed = await refreshReadyClient(client, runtimeSurface);
-                return refreshed.url;
-              } catch {
-                return null;
-              }
-            },
-          });
-          bootstrapSecretRef.current = secret;
-          client.connect();
-          setState({
-            status: "ready",
-            client,
-            token: boot.api_token ?? "",
-            tokenExpiresAt: boot.expires_in
-              ? bootstrapTokenExpiresAt(boot.expires_in)
-              : null,
-            modelName: boot.model_name ?? null,
-            ingressLimits: boot.limits ?? null,
-            runtimeSurface,
-          });
-        } catch (e) {
-          if (cancelled) return;
-          if (isBootstrapAuthRequired(e)) {
-            setState({ status: "auth", failed: !!secret });
-          } else {
-            setState({
-              status: "error",
-              message: e instanceof Error ? e.message : String(e),
-            });
-          }
-        }
-      })();
-      return () => {
-        cancelled = true;
-      };
-    },
-    [refreshReadyClient],
-  );
-
-  useEffect(() => {
-    if (state.status !== "ready" || state.tokenExpiresAt === null) return;
-    const client = state.client;
-    const timer = window.setTimeout(async () => {
-      try {
-        await refreshReadyClient(client, state.runtimeSurface);
-      } catch (e) {
-        if (isBootstrapAuthRequired(e)) {
-          setState({ status: "auth", failed: !!bootstrapSecretRef.current });
-        }
-      }
-    }, tokenRefreshDelayMs(state.tokenExpiresAt));
-    return () => window.clearTimeout(timer);
-  }, [refreshReadyClient, state]);
-
-  useEffect(() => {
-    const saved = consumeUrlBootstrapSecret() || loadSavedSecret();
-    return bootstrapWithSecret(saved);
-  }, [bootstrapWithSecret]);
+  const { state, bootstrapWithSecret, retryBootstrap, openAuth, changeModelName, logout, restartEngine } = useLocalGateway(prefetchChat);
 
   if (state.status === "loading") {
-    return (
-      <div className="flex h-full w-full items-center justify-center">
-        <div className="flex flex-col items-center gap-3 animate-in fade-in-0 duration-300">
-          <div className="flex items-center gap-2 text-sm text-muted-foreground">
-            <span className="relative flex h-2 w-2">
-              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-foreground/40" />
-              <span className="relative inline-flex h-2 w-2 rounded-full bg-foreground/60" />
-            </span>
-            {t("app.loading.connecting")}
-          </div>
-        </div>
-      </div>
-    );
+    return <StartupShell />;
   }
   if (state.status === "auth") {
     return (
-      <AuthForm
-        failed={!!state.failed}
-        onSecret={(s) => bootstrapWithSecret(s)}
-      />
+      <Suspense fallback={<StartupShell />}>
+        <AuthForm onSecret={bootstrapWithSecret} sessionExpired={state.reason === "expired"} />
+      </Suspense>
     );
   }
   if (state.status === "error") {
     return (
-      <div className="flex h-full w-full items-center justify-center px-4 text-center">
-        <div className="flex max-w-md flex-col items-center gap-3">
+      <main className="flex h-full w-full items-center justify-center px-4 text-center">
+        <div role="alert" className="flex max-w-md flex-col items-center gap-3">
           <p className="text-lg font-semibold">{t("app.error.title")}</p>
           <p className="text-sm text-muted-foreground">{state.message}</p>
           <p className="text-xs text-muted-foreground">
             {t("app.error.gatewayHint")}
           </p>
+          <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
+            <Button type="button" onClick={retryBootstrap}>
+              {t("common.retry")}
+            </Button>
+            <Button type="button" variant="outline" onClick={() => window.location.reload()}>
+              {t("app.loading.reloadPage")}
+            </Button>
+            <Button type="button" variant="ghost" onClick={openAuth}>
+              {t("app.error.signIn")}
+            </Button>
+          </div>
         </div>
-      </div>
+      </main>
     );
   }
 
-  const handleModelNameChange = (modelName: string | null) => {
-    setState((current) =>
-      current.status === "ready" ? { ...current, modelName } : current,
-    );
-  };
-
-  const handleLogout = () => {
-    if (state.status === "ready") {
-      state.client.close();
-    }
-    clearSavedSecret();
-    setState({ status: "auth" });
-  };
-
-  const handleNativeEngineRestart = async (): Promise<string> => {
-    const runtimeHost = createRuntimeHost(state.runtimeSurface);
-    if (!runtimeHost.restartEngine) {
-      throw new Error("native engine restart is unavailable");
-    }
-    rememberRestartRoute();
-    try {
-      window.localStorage.setItem(RESTART_STARTED_KEY, String(Date.now()));
-    } catch {
-      // ignore storage errors
-    }
-    try {
-      await runtimeHost.restartEngine();
-      const refreshed = await refreshReadyClient(state.client, state.runtimeSurface);
-      return refreshed.token;
-    } finally {
-      try {
-        window.localStorage.removeItem(RESTART_STARTED_KEY);
-        window.localStorage.removeItem(RESTART_ROUTE_KEY);
-      } catch {
-        // ignore storage errors
-      }
-    }
-  };
-
   return (
     <ClientProvider
+      key={state.generation}
       client={state.client}
       token={state.token}
       modelName={state.modelName}
       ingressLimits={state.ingressLimits}
+      webuiCapabilities={state.webuiCapabilities}
+      allowUpdateFlow={state.runtimeSurface !== "native"}
     >
-      <Shell
-        runtimeSurface={state.runtimeSurface}
-        onModelNameChange={handleModelNameChange}
-        onLogout={handleLogout}
-        onNativeEngineRestart={handleNativeEngineRestart}
-      />
+      <BrowserNotifications client={state.client} />
+      <QueuedGuidanceContext.Provider value={state.queue}>
+        <BackgroundProvider><RemoteInstances><ToastProvider><AutomationDeletionProvider><Shell
+          runtimeSurface={state.runtimeSurface}
+          draftStore={state.draftStore}
+          onModelNameChange={changeModelName}
+          onLogout={logout}
+          onNativeEngineRestart={restartEngine}
+        /></AutomationDeletionProvider></ToastProvider></RemoteInstances></BackgroundProvider>
+      </QueuedGuidanceContext.Provider>
     </ClientProvider>
   );
 }
 
 function Shell({
+  draftStore,
   runtimeSurface,
   onModelNameChange,
   onLogout,
   onNativeEngineRestart,
 }: {
+  draftStore: ComposerDraftStore;
   runtimeSurface: RuntimeSurface;
   onModelNameChange: (modelName: string | null) => void;
   onLogout: () => void;
   onNativeEngineRestart: () => Promise<string>;
 }) {
   const { t, i18n } = useTranslation();
+  const showToast = useToast()!;
+  const remoteConnections = useRemoteConnections();
+  const versionCheck = useVersionCheck();
+  const updateFlow = useUpdateFlow();
+  const localActive = remoteConnections?.localActive !== false;
+  const managingConnections = remoteConnections?.managing === true && !remoteConnections?.activeHostId;
+  const { theme, preference: themePreference, toggle, setTheme } = useTheme();
+  const managementMain = useRef<HTMLElement>(null);
+  const reportManagementSurface = remoteConnections?.reportManagementSurface;
+  useEffect(() => {
+    const main = managementMain.current;
+    if (!main || !reportManagementSurface) return;
+    const report = () => {
+      const rect = main.getBoundingClientRect();
+      reportManagementSurface({ left: rect.left, top: rect.top, width: rect.width, height: rect.height }, theme);
+    };
+    const observer = new ResizeObserver(report);
+    observer.observe(main);
+    window.addEventListener("resize", report);
+    report();
+    return () => { observer.disconnect(); window.removeEventListener("resize", report); };
+  }, [reportManagementSurface, theme]);
   const { client, getToken } = useClient();
-  const { theme, toggle } = useTheme();
-  const {
-    sessions,
-    loading,
-    refresh,
-    createChat,
-    forkChat,
-    deleteChat,
-    getSessionAutomations,
-  } = useSessions();
-  const {
-    state: sidebarState,
-    loading: sidebarStateLoading,
-    update: updateSidebarState,
-  } =
-    useSidebarState(sessions, !loading);
+  useReconnectRuns(client, getToken);
   const initialRouteRef = useRef<ShellRoute | null>(null);
   if (!initialRouteRef.current) initialRouteRef.current = readShellRoute();
-  const [activeKey, setActiveKey] = useState<string | null>(
-    initialRouteRef.current.activeKey,
-  );
-  const [view, setView] = useState<ShellView>(initialRouteRef.current.view);
-  const [temporarySessions, setTemporarySessions] = useState<Record<string, ChatSummary>>({});
-  const [temporaryChatEnabled, setTemporaryChatEnabled] = useState(false);
-  const [settingsInitialSection, setSettingsInitialSection] =
-    useState<SettingsSectionKey>(initialRouteRef.current.settingsSection);
-  const [hostSidebarOpen, setHostSidebarOpen] =
-    useState<boolean>(readSidebarOpen);
-  const [sidebarWidth, setSidebarWidth] = useState(readSidebarWidth);
-  const [sidebarDragging, setSidebarDragging] = useState(false);
-  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
-  const [sessionSearchOpen, setSessionSearchOpen] = useState(false);
+
+  const temporary = useTemporaryChatState();
+  const {
+    temporarySessions, setTemporarySessions, temporarySessionList, pendingTemporaryDiscardsRef,
+    disconnectedTemporaryKeys, temporaryChatEnabled, setTemporaryChatEnabled,
+  } = temporary;
+  const {
+    setIncludeArchived, sessions, loading, serverArchivedKeys, archivesLoaded, sessionsError,
+    refresh, createChat, forkChat, deleteChat, forgetOptimisticChats, sessionsLoaded,
+    catalogLoaded, sidebarState, sidebarStateLoading, sidebarStateLoadError, updateSidebarState,
+    saveSidebarState, saveSessionTitle, workbenchState, updateWorkbenchState,
+  } = useShellCatalog({
+    t, showToast, localActive, initialRoute: initialRouteRef.current,
+  });
+
+  const location = useShellLocation({
+    localActive, managingConnections, initialRoute: initialRouteRef.current, temporarySessions,
+  });
+  const {
+    activeKey, view, pendingLanding, setPendingLanding, chatVisited,
+    blankRestoreRevision, setBlankRestoreRevision, renderChat, settingsInitialSection,
+    settingsFocus, sessionSearchOpen, setSessionSearchOpen, sessionSearchPresent,
+    setSessionSearchPresent, creationNavigation, registerSettingsExitGuard, workspaceError,
+    setWorkspaceError, draftWorkspaceScope, setDraftWorkspaceScope, temporarySessionsRef,
+  } = location;
+
+  const [topBarThreadActionsHost, setTopBarThreadActionsHost] = useState<HTMLDivElement | null>(null);
+  const [topBarGoalHost, setTopBarGoalHost] = useState<HTMLDivElement | null>(null);
+  const [overviewScope, setOverviewScope] = useState<OverviewScope>("all");
+  const [overviewRequest, setOverviewRequest] = useState({ id: 0, expand: false });
+  const sessionProjectsRef = useRef<readonly ProjectWorkspaceGroup[]>([]);
   const mobileWorkbench = useMediaQuery("(max-width: 767px)");
-  const workbenchState = sidebarState.workbench;
-  const updateWorkbenchState = useCallback((
-    updater: (current: WorkbenchState) => WorkbenchState,
-  ) => {
-    void updateSidebarState((current) => {
-      const next = updater(current.workbench);
-      return next === current.workbench ? current : { ...current, workbench: next };
-    });
-  }, [updateSidebarState]);
   const lastActivePaneByTabRef = useRef(new Map<string, string>());
-  const [creatingPane, setCreatingPane] = useState(false);
-  const topicSessions = sessions;
-  const [pendingDelete, setPendingDelete] = useState<{
-    items: SidebarDeleteItem[];
-    automations?: SessionAutomationJob[];
-  } | null>(null);
-  const [pendingRename, setPendingRename] = useState<{
-    key: string;
-    label: string;
-  } | null>(null);
-  const [pendingTabRename, setPendingTabRename] = useState<{
-    key: string;
-    label: string;
-  } | null>(null);
-  const [pendingProjectRename, setPendingProjectRename] = useState<{
-    key: string;
-    label: string;
-  } | null>(null);
-  const restartSawDisconnectRef = useRef(false);
-  const [restartToast, setRestartToast] = useState<string | null>(null);
-  const [isRestarting, setIsRestarting] = useState(false);
-  const [pairingRequests, setPairingRequests] = useState<PairingRequestInfo[]>([]);
-  const [pairingBusyCode, setPairingBusyCode] = useState<string | null>(null);
-  const [pairingError, setPairingError] = useState<string | null>(null);
-  const pairingRefreshRef = useRef<Promise<number> | null>(null);
-  const [snoozedPairingCodes, setSnoozedPairingCodes] = useState<Map<string, number>>(
-    () => new Map(),
+  const [creatingPaneKey, setCreatingPaneKey] = useState<string | null>(null);
+  const creatingPane = creatingPaneKey !== null;
+  const [deletingKeys, setDeletingKeys] = useState<Set<string>>(() => new Set());
+  const { sessions: archiveSessions, archivedKeys, pins: archivePins, start: startArchive } = useOptimisticArchive(
+    sessions, serverArchivedKeys, archivesLoaded, sessionsLoaded, sidebarState.pinned_keys, updateSidebarState, saveSidebarState, refresh,
   );
-  const [runningChatIds, setRunningChatIds] = useState<Set<string>>(() => new Set());
+  const topicSessions = useMemo(() => deletingKeys.size === 0 ? archiveSessions
+    : archiveSessions.filter((session) => !deletingKeys.has(session.key)), [deletingKeys, archiveSessions]);
+  const archivedPaneKeys = useMemo(() => new Set(archivedKeys), [archivedKeys]);
+  const nativeSessionKeys = useMemo(() => new Set(sessions
+    .filter((session) => session.kind !== "channel")
+    .map((session) => session.key)), [sessions]);
+  const { runStore } = client;
+  const runningChatIdList = useSyncExternalStore(runStore.subscribeActive, runStore.getActiveSnapshot);
   const [updatedChatIds, setUpdatedChatIds] = useState<Set<string>>(readSessionUpdateChatIds);
   const [workspaces, setWorkspaces] = useState<WorkspacesPayload | null>(null);
-  const skills = useSkills(getToken);
-  const pageVisible = usePageVisibility();
-  const [settingsSnapshot, setSettingsSnapshot] = useState<SettingsPayload | null>(null);
-  const [pendingAutomationMessage, setPendingAutomationMessage] = useState<{
-    id: string;
-    chatId: string;
-    content: string;
-    images?: SendAttachment[];
-    options?: SendOptions;
-  } | null>(null);
-  const settingsExitGuardRef = useRef<SettingsExitGuard | null>(null);
-  const currentShellRouteRef = useRef<ShellRoute>({ view, activeKey, settingsSection: settingsInitialSection });
-  currentShellRouteRef.current = { view, activeKey, settingsSection: settingsInitialSection };
-  const registerSettingsExitGuard = useCallback((guard: SettingsExitGuard | null) => {
-    settingsExitGuardRef.current = guard;
-  }, []);
-  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
-  const [draftWorkspaceScope, setDraftWorkspaceScope] =
-    useState<WorkspaceScopePayload | null>(null);
+  const { skills, loading: skillsLoading, error: skillsError } = useSkills(getToken);
   const [workspaceOverrides, setWorkspaceOverrides] =
     useState<Record<string, WorkspaceScopePayload>>({});
-  const runningChatIdsRef = useRef<Set<string>>(new Set());
-  const activeChatIdRef = useRef<string | null>(null);
+  const [scopeEdits, setScopeEdits] = useState<Record<string, { pending?: WorkspaceScopePayload; error?: string }>>({});
+  const requestWorkspaceScope = useCallback((chatId: string, next: WorkspaceScopePayload) => {
+    if (client.status !== "open") {
+      setScopeEdits(current => ({ ...current, [chatId]: { error: t("connection.closed") } }));
+      return;
+    }
+    setScopeEdits(current => ({ ...current, [chatId]: { pending: next } }));
+    client.setWorkspaceScope(chatId, next);
+  }, [client, t]);
+  useEffect(() => client.onStatus(status => {
+    if (status !== "open") setScopeEdits(current => Object.values(current).some(edit => edit.pending)
+      ? Object.fromEntries(Object.entries(current).map(([id, edit]) => [id, edit.pending ? { error: t("connection.closed") } : edit]))
+      : current);
+  }), [client, t]);
+  const visibleChatIdsRef = useRef<ReadonlySet<string>>(new Set());
   const pendingCreatedSessionKeyRef = useRef<string | null>(null);
-  const temporarySessionsRef = useRef<Record<string, ChatSummary>>({});
+  const chatActiveKey = view === "overview" ? null : activeKey;
+  const activeTemporarySession = chatActiveKey ? temporarySessions[chatActiveKey] ?? null : null;
+  const temporaryChatId = activeTemporarySession?.chatId ?? null;
+  const temporaryChatActive = temporaryChatId !== null;
+  const temporaryChatRequested = temporaryChatActive || temporaryChatEnabled;
+  const sessionsEmptyOnError =
+    sessionsError !== null && !loading && !sidebarStateLoading && topicSessions.length === 0 && temporarySessionList.length === 0;
+  const showHeroOverview =
+    !temporaryChatRequested
+    && (
+      sessions.length > 0
+      || temporarySessionList.length > 0
+      || archivedKeys.length > 0
+      || (view === "overview" && (loading || sidebarStateLoading || sessionsError !== null))
+    );
+
+  const { counts: automationCountsByKey, refresh: refreshAutomationCounts } = useSessionAutomationCounts(
+    getToken, topicSessions.length > 0 && localActive && !managingConnections && (view === "overview" || (view === "chat" && activeKey === null && showHeroOverview) || sessionSearchOpen),
+  );
+
+  const caches = useThreadCaches({ pendingTemporaryDiscardsRef, temporarySessionList, draftStore });
+  const { temporaryChatIds, filePreviewStore, threadMessageCache } = caches;
+
+  const dialogueFeed = useDialogueFeed(client);
+  const { recordView, togglePin: toggleActiveDialoguePin } = dialogueFeed;
+
+  const {
+    searchDestination, composerFocusTarget, consumeComposerFocus, commitNavigation, navigate,
+    onOpenSettings, onSettingsIntent, onOpenModelSettings, onInspectImagePreset,
+    onOpenSandboxSettings, onOpenApps, onOpenAutomations, onSettingsSectionChange,
+  } = useShellNavigation({
+    location, remoteConnections, initialRoute: initialRouteRef.current, mobileWorkbench,
+    workbenchState, archivedPaneKeys, recordView, preloadRoute: preloadShellRoute,
+  });
+
+  const runningChatIds = useMemo(() => new Set(runningChatIdList), [runningChatIdList]);
+  const { onCreateTemporaryChat, onCloseTemporaryChat, onTemporaryChatEnabledChange } = useTemporaryChatActions(temporary, {
+    client, draftStore, caches, location, navigate, runningChatIds, t, showToast,
+  });
+
+  const {
+    settingsSnapshot, setSettingsSnapshot, settingsLoading, settingsRefreshGenerationRef,
+  } = useShellSettings({ client, getToken, view });
   const effectiveRuntimeSurface =
     settingsSnapshot?.surface ?? settingsSnapshot?.runtime_surface ?? runtimeSurface;
   const showHostChrome = isNativeRuntime(effectiveRuntimeSurface);
-  const showMainSidebar = view !== "settings";
-  const activeTemporarySession = activeKey ? temporarySessions[activeKey] ?? null : null;
-  const temporaryChatId = activeTemporarySession?.chatId ?? null;
-  const temporaryChatActive = view === "chat" && temporaryChatId !== null;
-  const temporaryChatRequested = temporaryChatActive || temporaryChatEnabled;
-  const temporarySessionList = useMemo(
-    () => Object.values(temporarySessions).sort((a, b) => (
-      Date.parse(b.createdAt ?? "") - Date.parse(a.createdAt ?? "")
-    )),
-    [temporarySessions],
-  );
-  const temporaryChatIds = useMemo(
-    () => temporarySessionList.map((session) => session.chatId),
-    [temporarySessionList],
-  );
-
-  const navigate = useCallback(
-    (route: ShellRoute, options?: { replace?: boolean }) => {
-      const leave = () => {
-        setActiveKey(route.activeKey);
-        setView(route.view);
-        setSettingsInitialSection(route.settingsSection);
-        writeShellRoute(route, options?.replace);
-      };
-      if (currentShellRouteRef.current.view === "settings" && route.view !== "settings" && settingsExitGuardRef.current) {
-        settingsExitGuardRef.current(leave);
-      } else leave();
-    },
-    [],
-  );
-
-  useEffect(() => {
-    const applyRoute = () => {
-      const route = readShellRoute();
-      if (currentShellRouteRef.current.view === "settings" && route.view !== "settings" && settingsExitGuardRef.current) {
-        writeShellRoute(currentShellRouteRef.current, true);
-        settingsExitGuardRef.current(() => {
-          setActiveKey(route.activeKey);
-          setView(route.view);
-          setSettingsInitialSection(route.settingsSection);
-          writeShellRoute(route, true);
-          setWorkspaceError(null);
-          if (route.view === "chat" && !route.activeKey) setDraftWorkspaceScope(null);
-        });
-        return;
-      }
-      setActiveKey(route.activeKey);
-      setView(route.view);
-      setSettingsInitialSection(route.settingsSection);
-      setWorkspaceError(null);
-      if (route.view === "chat" && !route.activeKey) {
-        setDraftWorkspaceScope(null);
-      }
-    };
-    window.addEventListener("hashchange", applyRoute);
-    window.addEventListener("popstate", applyRoute);
-    return () => {
-      window.removeEventListener("hashchange", applyRoute);
-      window.removeEventListener("popstate", applyRoute);
-    };
-  }, []);
-
-  useEffect(() => {
-    temporarySessionsRef.current = temporarySessions;
-  }, [temporarySessions]);
-
-  useEffect(() => {
-    if (view === "chat" && !activeKey) return;
-    setTemporaryChatEnabled(false);
-  }, [activeKey, view]);
-
-  useEffect(() => () => {
-    for (const session of Object.values(temporarySessionsRef.current)) {
-      client.discardTemporaryChat(session.chatId);
-    }
-  }, [client]);
-
-  useEffect(() => {
-    let cancelled = false;
-    fetchSettings(getToken())
-      .then((payload) => {
-        if (!cancelled) setSettingsSnapshot(payload);
-      })
-      .catch(() => {
-        if (!cancelled) setSettingsSnapshot(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [getToken]);
-
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(
-        SIDEBAR_STORAGE_KEY,
-        hostSidebarOpen ? "1" : "0",
-      );
-    } catch {
-      // ignore storage errors (private mode, etc.)
-    }
-    try {
-      window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(sidebarWidth));
-    } catch {
-      // Storage can be unavailable in private browsing.
-    }
-  }, [hostSidebarOpen, sidebarWidth]);
 
   useEffect(() => {
     writeSessionUpdateChatIds(updatedChatIds);
   }, [updatedChatIds]);
 
-  const refreshPairingRequests = useCallback((): Promise<number> => {
-    if (pairingRefreshRef.current) return pairingRefreshRef.current;
-
-    const request = (async () => {
-      try {
-        const payload = await fetchPairingRequests(getToken());
-        const requests = Array.isArray(payload.requests) ? payload.requests : [];
-        setPairingRequests(requests);
-        setSnoozedPairingCodes((current) => {
-          if (current.size === 0) return current;
-          const activeCodes = new Set(requests.map((request) => request.code));
-          const now = Date.now();
-          const next = new Map(
-            Array.from(current).filter(
-              ([code, snoozedUntil]) => activeCodes.has(code) && snoozedUntil > now,
-            ),
-          );
-          return next.size === current.size ? current : next;
-        });
-        return requests.length;
-      } catch {
-        // Pairing is an opportunistic WebUI affordance. The slash command path
-        // remains available if this polling request fails.
-        return 0;
-      }
-    })();
-    const clearRequest = () => {
-      if (pairingRefreshRef.current === request) pairingRefreshRef.current = null;
-    };
-    pairingRefreshRef.current = request;
-    void request.then(clearRequest, clearRequest);
-    return request;
-  }, [getToken]);
-
-  useEffect(() => {
-    if (!pageVisible) return undefined;
-
-    let disposed = false;
-    let timer: number | null = null;
-    const poll = async () => {
-      const requestCount = await refreshPairingRequests();
-      if (disposed) return;
-      timer = window.setTimeout(
-        () => void poll(),
-        requestCount > 0 ? PAIRING_POLL_INTERVAL_MS : PAIRING_IDLE_POLL_INTERVAL_MS,
-      );
-    };
-    void poll();
-    return () => {
-      disposed = true;
-      if (timer !== null) window.clearTimeout(timer);
-    };
-  }, [pageVisible, refreshPairingRequests]);
+  useEffect(() => client.onReady(() => {
+    invalidateToolsCatalog(client);
+    expireSettingsRevisits(client);
+  }), [client]);
 
   const activeSession = useMemo<ChatSummary | null>(() => {
-    if (!activeKey) return null;
-    if (temporarySessions[activeKey]) return temporarySessions[activeKey];
-    return sessions.find((s) => s.key === activeKey) ?? null;
-  }, [sessions, activeKey, temporarySessions]);
+    if (!chatActiveKey) return null;
+    if (temporarySessions[chatActiveKey]) return temporarySessions[chatActiveKey];
+    return topicSessions.find((s) => s.key === chatActiveKey) ?? null;
+  }, [topicSessions, chatActiveKey, temporarySessions]);
   const activeTabMatch = useMemo(() => (
-    activeKey && !temporarySessions[activeKey]
-      ? workbenchTabForPane(workbenchState, activeKey)
+    chatActiveKey && activeSession?.kind !== "channel" && !temporarySessions[chatActiveKey]
+      ? workbenchTabForPane(workbenchState, chatActiveKey)
       : null
-  ), [activeKey, temporarySessions, workbenchState]);
+  ), [chatActiveKey, activeSession?.kind, temporarySessions, workbenchState]);
   const activeTabKey = activeTabMatch?.tabKey ?? null;
   const activeTabState = activeTabMatch?.tab ?? null;
   const activePaneSession = activeSession;
   useEffect(() => {
-    if (!activeTabKey || !activeKey || !activeTabState?.paneKeys.includes(activeKey)) return;
-    lastActivePaneByTabRef.current.set(activeTabKey, activeKey);
-  }, [activeKey, activeTabKey, activeTabState]);
-  const runningChatIdList = useMemo(() => Array.from(runningChatIds), [runningChatIds]);
+    if (!activeTabKey || !chatActiveKey || !activeTabState?.paneKeys.includes(chatActiveKey)) return;
+    lastActivePaneByTabRef.current.set(activeTabKey, chatActiveKey);
+  }, [chatActiveKey, activeTabKey, activeTabState]);
+
   const updatedChatIdList = useMemo(() => Array.from(updatedChatIds), [updatedChatIds]);
   const recoveryChatIdList = useMemo(
     () => sessions
@@ -1390,35 +393,45 @@ function Shell({
     [sessions],
   );
   const activeChatId = activePaneSession?.chatId ?? null;
+  const chatVisible = renderChat && localActive && !managingConnections;
+  const renderWorkspaceSurface = (view === "chat" || view === "overview") && !pendingLanding;
+  const workspaceSurfaceVisible = renderWorkspaceSurface && localActive && !managingConnections;
+  const [openingHistoryKey, setOpeningHistoryKey] = useState(() =>
+    chatVisible && !remoteConnections?.embeddedManagement && !initialRouteRef.current?.temporary
+      && !activeSession && activeKey?.startsWith("websocket:") ? activeKey : null);
+  const openingPaneKey = useRef(openingHistoryKey).current;
+  if (openingHistoryKey && (activeKey !== openingHistoryKey || !chatVisible)) setOpeningHistoryKey(null);
+  const sessionsByKey = useMemo(() => new Map(topicSessions.map(session => [session.key, session])), [topicSessions]);
+  const visibleSessionKeys = useMemo(() => new Set(!chatVisible || !activeSession ? []
+    : !mobileWorkbench && activeTabState ? activeTabState.paneKeys.filter(key => nativeSessionKeys.has(key) && sessionsByKey.has(key))
+    : [activeSession.key]), [activeSession, activeTabState, chatVisible, mobileWorkbench, nativeSessionKeys, sessionsByKey]);
   useEffect(() => {
-    activeChatIdRef.current = activeChatId;
-    if (!activeChatId) return;
-    setUpdatedChatIds((current) => {
-      if (!current.has(activeChatId)) return current;
+    const ids = new Set([...visibleSessionKeys].flatMap(key => {
+      const session = sessionsByKey.get(key) ?? temporarySessions[key];
+      return session ? [session.chatId] : [];
+    }));
+    visibleChatIdsRef.current = ids;
+    setUpdatedChatIds(current => {
+      if (![...ids].some(id => current.has(id))) return current;
       const next = new Set(current);
-      next.delete(activeChatId);
+      for (const id of ids) next.delete(id);
       return next;
     });
-  }, [activeChatId]);
+  }, [sessionsByKey, temporarySessions, visibleSessionKeys]);
+  const sessionWorkspaceScope = (activeChatId ? workspaceOverrides[activeChatId] : null) ?? activePaneSession?.workspaceScope;
   const activeWorkspaceScope = useMemo<WorkspaceScopePayload | null>(() => {
     if (temporaryChatRequested) {
       return workspaces?.default_scope
         ? normalizeWorkspaceScope(scopeWithAccessMode(workspaces.default_scope, "restricted"))
         : null;
     }
-    if (activeChatId && workspaceOverrides[activeChatId]) {
-      return workspaceOverrides[activeChatId];
-    }
-    if (activePaneSession?.workspaceScope) {
-      return activePaneSession.workspaceScope;
-    }
-    return draftWorkspaceScope ?? workspaces?.default_scope ?? null;
+    if (activePaneSession?.kind === "channel") return activePaneSession.workspaceScope ?? null;
+    return sessionWorkspaceScope ?? draftWorkspaceScope ?? workspaces?.default_scope ?? null;
   }, [
-    activeChatId,
-    activePaneSession?.workspaceScope,
+    activePaneSession,
+    sessionWorkspaceScope,
     draftWorkspaceScope,
     temporaryChatRequested,
-    workspaceOverrides,
     workspaces?.default_scope,
   ]);
   const activeChatRunning = activeChatId ? runningChatIds.has(activeChatId) : false;
@@ -1437,7 +450,7 @@ function Shell({
   }, [refreshWorkspaces]);
 
   useEffect(() => {
-    if (loading) return;
+    if (!catalogLoaded) return;
     const knownChatIds = new Set(sessions.map((session) => session.chatId));
     setUpdatedChatIds((current) => {
       const next = new Set(
@@ -1449,20 +462,33 @@ function Shell({
       const entries = Object.entries(current).filter(([chatId]) => knownChatIds.has(chatId));
       return entries.length === Object.keys(current).length ? current : Object.fromEntries(entries);
     });
-  }, [loading, sessions]);
+  }, [catalogLoaded, sessions]);
 
   useEffect(() => {
-    if (loading || sidebarStateLoading) return;
+    if (!sessionsLoaded || sidebarStateLoading) return;
+    const archived = new Set(serverArchivedKeys);
     const validKeys = new Set(sessions.map((session) => session.key));
-    updateWorkbenchState((current) => {
-      return reconcileWorkbench(current, validKeys);
-    });
-  }, [
-    loading,
-    sidebarStateLoading,
-    sessions,
-    updateWorkbenchState,
-  ]);
+    const active = (key: string) => validKeys.has(key) && !archived.has(key);
+    const missingPane = Object.values(workbenchState.tabs).some(({ paneKeys }) => !paneKeys.every(active));
+    setIncludeArchived(sidebarState.view.show_archived || sessionSearchOpen || view === "overview" || (view === "chat" && activeKey === null && showHeroOverview) || missingPane
+      || Boolean(activeKey && !temporarySessions[activeKey] && !active(activeKey)));
+  }, [activeKey, serverArchivedKeys, sessionSearchOpen, sessions, sessionsLoaded, showHeroOverview, sidebarState.view.show_archived,
+    sidebarStateLoading, temporarySessions, view, workbenchState]);
+
+  useEffect(() => {
+    if (!catalogLoaded || sidebarStateLoading) return;
+    if (Object.values(workbenchState.tabs).every(tab => tab.paneKeys.every(key => nativeSessionKeys.has(key)))) return;
+    let cancelled = false;
+    void fetchWorkbenchKeys(getToken()).then(keys => {
+      if (cancelled) return;
+      const listed = new Set(nativeSessionKeys);
+      for (const key of keys) {
+        if (key.startsWith("websocket:")) listed.add(key);
+      }
+      updateWorkbenchState(current => current === workbenchState ? reconcileWorkbench(current, listed) : current);
+    }).catch(() => { /* A failed read cannot confirm deletion. */ });
+    return () => { cancelled = true; };
+  }, [catalogLoaded, getToken, nativeSessionKeys, sidebarStateLoading, updateWorkbenchState, workbenchState]);
 
   useEffect(() => {
     if (loading) return;
@@ -1472,15 +498,16 @@ function Shell({
     }
     if (!activeKey) return;
     const currentRoute = readShellRoute();
+    if (temporarySessions[activeKey]) return;
     if (currentRoute.temporary) {
-      if (temporarySessions[activeKey]) return;
-      navigate(defaultShellRoute(), { replace: true });
+      navigate(currentRoute.view === "chat" ? defaultShellRoute() : {
+        ...currentRoute, activeKey: null, temporary: false,
+      }, { replace: true });
       return;
     }
-    if (sessions.some((session) => session.key === activeKey)) return;
-    // WebKit can commit the route before useSessions' optimistic insert.
-    // Keep that just-created destination valid until the session list catches up.
-    if (pendingCreatedKey === activeKey) return;
+    if (topicSessions.some((session) => session.key === activeKey)) return;
+    // WebKit can commit the new chat route before useSessions' optimistic insert.
+    if (pendingCreatedKey === activeKey || !catalogLoaded) return;
     navigate(
       currentRoute.view === "chat"
         ? defaultShellRoute()
@@ -1490,24 +517,36 @@ function Shell({
           },
       { replace: true },
     );
-  }, [activeKey, loading, navigate, sessions, temporarySessions]);
+  }, [activeKey, catalogLoaded, loading, navigate, sessions, temporarySessions, topicSessions]);
 
+  const recordThreadUpdate = useCallback((chatId: string) => {
+    if (temporarySessionsRef.current[`websocket:${chatId}`]) return;
+    const unread = !visibleChatIdsRef.current.has(chatId);
+    setUpdatedChatIds(current => {
+      if (current.has(chatId) === unread) return current;
+      const next = new Set(current);
+      if (unread) next.add(chatId); else next.delete(chatId);
+      return next;
+    });
+  }, []);
   useEffect(() => {
     return client.onSessionUpdate((chatId, scope, workspaceScope) => {
-      if (scope === "thread") {
-        setUpdatedChatIds((current) => {
-          const next = new Set(current);
-          if (activeChatIdRef.current === chatId) {
-            next.delete(chatId);
-          } else {
-            next.add(chatId);
-          }
-          return next.size === current.size && next.has(chatId) === current.has(chatId)
-            ? current
-            : next;
-        });
+      const channelSession = isChannelChatAlias(chatId);
+      if (scope === "history_invalidated" || (scope === "thread" && channelSession && !client.hasTranscript(chatId))) {
+        const key = client.sessionKeyForChat(chatId);
+        if (key) {
+          threadMessageCache.delete(key);
+          if (scope === "thread") client.threadCache.delete(key);
+        }
       }
-      if (!workspaceScope) return;
+      if (scope === "thread" || scope === "history_invalidated") recordThreadUpdate(chatId);
+      if (channelSession || !workspaceScope) return;
+      setScopeEdits(current => {
+        if (!current[chatId]) return current;
+        const next = { ...current };
+        delete next[chatId];
+        return next;
+      });
       const next = normalizeWorkspaceScope(workspaceScope);
       setWorkspaceOverrides((current) => ({
         ...current,
@@ -1517,16 +556,22 @@ function Shell({
       setWorkspaceError(null);
       void refreshWorkspaces();
     });
-  }, [client, refreshWorkspaces]);
+  }, [client, recordThreadUpdate, refreshWorkspaces, threadMessageCache]);
 
   useEffect(() => {
     return client.onError((error) => {
       if (error.kind !== "workspace_scope_rejected") return;
-      if (error.chatId && error.chatId !== activeChatIdRef.current) return;
+      if (error.chatId && !error.turnId) {
+        const id = error.chatId;
+        setScopeEdits(current => ({ ...current, [id]: { error: t("errors.workspaceScopeRejected.body") } }));
+        void refreshWorkspaces();
+        return;
+      }
+      if (error.chatId && error.chatId !== activeChatId) return;
       setWorkspaceError(t("errors.workspaceScopeRejected.body"));
       void refreshWorkspaces();
     });
-  }, [client, refreshWorkspaces, t]);
+  }, [activeChatId, client, refreshWorkspaces, t]);
 
   useEffect(() => {
     if (loading) return;
@@ -1538,51 +583,23 @@ function Shell({
     for (const chatId of activeRunIds) {
       client.attach(chatId);
     }
-    setRunningChatIds((current) => {
-      let changed = false;
-      const next = new Set(current);
-      for (const chatId of activeRunIds) {
-        if (!next.has(chatId)) changed = true;
-        next.add(chatId);
-      }
-      if (!changed) return current;
-      runningChatIdsRef.current = next;
-      return next;
-    });
-    setUpdatedChatIds((current) => {
-      let changed = false;
-      const next = new Set(current);
-      for (const chatId of activeRunIds) {
-        if (next.delete(chatId)) changed = true;
-      }
-      return changed ? next : current;
-    });
   }, [client, loading, sessions]);
 
-  const openHostSidebar = useCallback(() => {
-    setHostSidebarOpen(true);
-  }, []);
-
-  const closeMobileSidebar = useCallback(() => {
-    setMobileSidebarOpen(false);
-  }, []);
-
-  const toggleSidebar = useCallback(() => {
-    const isNativeHost =
-      typeof window !== "undefined" &&
-      window.matchMedia("(min-width: 1024px)").matches;
-    if (isNativeHost) {
-      setHostSidebarOpen((v) => !v);
-    } else {
-      setMobileSidebarOpen((v) => !v);
+  useEffect(() => {
+    if (!pendingLanding || loading) return;
+    if (sessions.length || temporarySessionList.length) {
+      navigate(overviewShellRoute(null), { replace: true, animate: false });
+    } else if (sessionsError === null) {
+      setPendingLanding(false);
     }
-  }, []);
+  }, [loading, navigate, pendingLanding, sessions.length, sessionsError, temporarySessionList.length]);
 
   const applyWorkspaceScope = useCallback(
     (scope: WorkspaceScopePayload) => {
       const next = normalizeWorkspaceScope(scope);
       setWorkspaceError(null);
       if (activeChatId) {
+        if (isChannelChatAlias(activeChatId)) return;
         if (temporaryChatActive) {
           setTemporarySessions((current) => {
             if (!activeKey || !current[activeKey]) return current;
@@ -1592,410 +609,228 @@ function Shell({
             };
           });
         } else if (!activeChatRunning) {
-          client.setWorkspaceScope(activeChatId, next);
+          requestWorkspaceScope(activeChatId, next);
         }
         return;
       }
       setDraftWorkspaceScope(next);
     },
-    [activeChatId, activeChatRunning, activeKey, client, temporaryChatActive],
+    [activeChatId, activeChatRunning, activeKey, requestWorkspaceScope, temporaryChatActive],
   );
 
-  const onCreateChat = useCallback(async (
-    workspaceScope?: WorkspaceScopePayload | null,
-    _initialMessage?: string,
-    modelPreset?: string | null,
-  ) => {
-    try {
-      const scope = workspaceScope ?? activeWorkspaceScope;
-      const chatId = await createChat(scope, modelPreset);
-      const key = `websocket:${chatId}`;
-      pendingCreatedSessionKeyRef.current = key;
-      navigate({
-        view: "chat",
-        activeKey: key,
-        settingsSection: "overview",
-      });
-      setMobileSidebarOpen(false);
-      if (scope) {
-        setWorkspaceOverrides((current) => ({
-          ...current,
-          [chatId]: normalizeWorkspaceScope(scope),
-        }));
-      }
-      return chatId;
-    } catch (e) {
-      console.error("Failed to create chat", e);
-      if (e instanceof Error && e.message.startsWith("workspace_scope_rejected:")) {
-        setWorkspaceError(t("errors.workspaceScopeRejected.body"));
-      }
-      return null;
-    }
-  }, [activeWorkspaceScope, createChat, navigate, t]);
+  const {
+    forkingChatId, pendingAutomationMessage, setPendingAutomationMessage, onCreateChat,
+    onStartAutomationChat, onPendingAutomationMessageConsumed, onForkChat,
+  } = useChatCreation({
+    t, showToast, sessions, createChat, forkChat, sidebarState, creationNavigation,
+    setWorkspaceError, setWorkspaceOverrides, pendingCreatedSessionKeyRef, navigate,
+    activeWorkspaceScope,
+  });
 
-  const onStartAutomationChat = useCallback(async (
-    content: string,
-    images?: SendAttachment[],
-    options?: SendOptions,
-    modelPreset?: string | null,
-  ) => {
-    const chatId = await onCreateChat(
-      options?.workspaceScope ?? activeWorkspaceScope,
-      content,
-      modelPreset,
-    );
-    if (!chatId) return false;
-    setPendingAutomationMessage({
-      id: crypto.randomUUID(),
-      chatId,
-      content,
-      images,
-      options,
-    });
-    return true;
-  }, [activeWorkspaceScope, onCreateChat]);
-
-  const onPendingAutomationMessageConsumed = useCallback((id: string) => {
-    setPendingAutomationMessage((current) => current?.id === id ? null : current);
-  }, []);
-
-  const onCreateTemporaryChat = useCallback(
-    async (
-      workspaceScope?: WorkspaceScopePayload | null,
-      initialMessage?: string,
-      modelPreset?: string | null,
-    ) => {
-      try {
-        const chatId = await client.newTemporaryChat();
-        const session = createTemporaryChatSession(chatId);
-        const restrictedScope = workspaceScope
-          ? normalizeWorkspaceScope(scopeWithAccessMode(workspaceScope, "restricted"))
-          : null;
-        const nextSession: ChatSummary = {
-          ...session,
-          preview: initialMessage ?? "",
-          modelPreset: modelPreset ?? null,
-          ...(restrictedScope ? { workspaceScope: restrictedScope } : {}),
-        };
-        setTemporarySessions((current) => ({
-          ...current,
-          [nextSession.key]: nextSession,
-        }));
-        setTemporaryChatEnabled(false);
-        setWorkspaceError(null);
-        setSessionSearchOpen(false);
-        navigate({
-          view: "chat",
-          activeKey: nextSession.key,
-          settingsSection: "overview",
-          temporary: true,
-        });
-        setMobileSidebarOpen(false);
-        return nextSession.chatId;
-      } catch (error) {
-        console.error("Failed to create temporary chat", error);
-        return null;
-      }
-    },
-    [client, navigate],
-  );
-
-  const onForkChat = useCallback(async (
-    sourceChatId: string,
-    beforeUserIndex: number,
-  ) => {
-    try {
-      const sourceSession = sessions.find((session) => session.chatId === sourceChatId);
-      const sourceTitle = sourceSession
-        ? displayTitle(sourceSession, sidebarState.title_overrides, t("chat.newChat"))
-        : t("chat.newChat");
-      const chatId = await forkChat(
-        sourceChatId,
-        beforeUserIndex,
-        t("chat.forkTitle", { title: sourceTitle }),
+  const syncDraftScopeFromOverview = useCallback((nextScope: OverviewScope) => {
+    if (nextScope === "all" || isChannelWorkspace(nextScope.projectId)) return;
+    const matched = sessionProjectsRef.current.find((group) => group.project.id === nextScope.projectId)?.project;
+    if (!matched) return;
+    setWorkspaceError(null);
+    if (matched.isGeneral || !matched.path) {
+      setDraftWorkspaceScope(
+        workspaces?.default_scope ? normalizeWorkspaceScope(workspaces.default_scope) : null,
       );
-      navigate({
-        view: "chat",
-        activeKey: `websocket:${chatId}`,
-        settingsSection: "overview",
-      });
-      setMobileSidebarOpen(false);
-      return chatId;
-    } catch (e) {
-      console.error("Failed to fork chat", e);
-      return null;
+      return;
     }
-  }, [forkChat, navigate, sessions, sidebarState.title_overrides, t]);
+    const accessMode = (draftWorkspaceScope ?? workspaces?.default_scope)?.access_mode ?? "restricted";
+    setDraftWorkspaceScope(normalizeWorkspaceScope({
+      project_path: matched.path,
+      project_name: matched.name,
+      access_mode: accessMode,
+    }));
+  }, [draftWorkspaceScope, setDraftWorkspaceScope, setWorkspaceError, workspaces?.default_scope]);
 
-  const onNewChat = useCallback(() => {
-    navigate(defaultShellRoute());
+  const handleOverviewScopeChange = useCallback((nextScope: OverviewScope) => {
+    setOverviewScope(nextScope);
+    syncDraftScopeFromOverview(nextScope);
+  }, [syncDraftScopeFromOverview]);
+
+  const onNewChatInProject = useCallback((projectPath?: string, projectName?: string) => {
+    const path = projectPath?.trim();
+    const accessMode = workspaces?.default_scope.access_mode ?? "restricted";
     setTemporaryChatEnabled(false);
-    setDraftWorkspaceScope(null);
+    setDraftWorkspaceScope(path ? normalizeWorkspaceScope({
+      project_path: path, project_name: projectName, access_mode: accessMode,
+    }) : null);
     setWorkspaceError(null);
     setSessionSearchOpen(false);
-    setMobileSidebarOpen(false);
-  }, [navigate]);
+    setOverviewRequest(({ id }) => ({ id: id + 1, expand: false }));
+    navigate(defaultShellRoute(), { focusComposer: true });
+  }, [navigate, workspaces?.default_scope.access_mode]);
 
-  const onTemporaryChatEnabledChange = useCallback((enabled: boolean) => {
-    if (view !== "chat" || activeKey) return;
-    setTemporaryChatEnabled(enabled);
+  const onNewChat = useCallback(() => {
+    const source = view === "chat" && !temporaryChatActive && activeSession?.kind !== "channel" ? sessionWorkspaceScope : null;
+    onNewChatInProject(source?.project_path, source?.project_name);
+  }, [activeSession?.kind, onNewChatInProject, sessionWorkspaceScope, temporaryChatActive, view]);
+
+  const undoNotice = useCallback((message: string, undo: () => void, onExpire?: () => void): ToastNotice => ({
+    message, tone: "success", action: { label: t("toast.undo"), run: undo }, onExpire,
+  }), [t]);
+
+  const onDismissNewChat = () => {
+    const key = "new:chat";
+    const draft = draftStore.get(key, true);
+    draftStore.discard(key);
+    setBlankRestoreRevision((revision) => revision + 1);
     setDraftWorkspaceScope(null);
-    setWorkspaceError(null);
-  }, [activeKey, view]);
-
-  const onNewChatInProject = useCallback(
-    (projectPath: string, projectName: string) => {
-      const base = workspaces?.default_scope ?? activeWorkspaceScope;
-      const trimmed = projectPath.trim();
-      if (!base || !trimmed) {
-        onNewChat();
+    navigate(overviewShellRoute(null), { animate: false });
+    const undo = () => {
+      if (draftStore.get(key, true)) {
+        void createChat(activeWorkspaceScope).then((chatId) => {
+          if (draft) draftStore.set(`websocket:${chatId}`, draft, true);
+          showToast({ tone: "success", message: t("toast.unarchivedSingle") });
+        }).catch(() => showToast({
+          tone: "error", message: t("toast.archiveFailed"),
+          action: { label: t("common.retry"), run: undo },
+        }));
         return;
       }
+      if (draft) draftStore.set(key, draft, true);
+      setBlankRestoreRevision((revision) => revision + 1);
       setTemporaryChatEnabled(false);
-      navigate(defaultShellRoute());
-      setDraftWorkspaceScope(normalizeWorkspaceScope({
-        project_path: trimmed,
-        project_name: projectName || projectNameFromPath(trimmed),
-        access_mode: base.access_mode,
-        restrict_to_workspace: base.access_mode === "restricted",
-      }));
+      setDraftWorkspaceScope(activeWorkspaceScope);
       setWorkspaceError(null);
-      setMobileSidebarOpen(false);
-    },
-    [activeWorkspaceScope, navigate, onNewChat, workspaces?.default_scope],
-  );
+      navigate(defaultShellRoute(), { animate: false });
+    };
+    showToast(undoNotice(t("toast.archivedSingle"), undo));
+  };
 
   const onSelectChat = useCallback(
-    (key: string) => {
+    (key: string, searchTarget?: SearchMessageTarget) => {
+      if (deletingKeys.has(key)) return;
       const selectedTemporary = temporarySessionsRef.current[key];
       const selected = selectedTemporary
         ?? sessions.find((session) => session.key === key);
-      const selectedChatId = selected?.chatId;
-      if (selectedChatId) {
-        setUpdatedChatIds((current) => {
-          if (!current.has(selectedChatId)) return current;
-          const next = new Set(current);
-          next.delete(selectedChatId);
-          return next;
-        });
-      }
-      if (selected?.workspaceScope) {
+      if (selected?.kind !== "channel" && selected?.workspaceScope) {
         setDraftWorkspaceScope(normalizeWorkspaceScope(selected.workspaceScope));
       } else {
         setDraftWorkspaceScope(null);
       }
       setWorkspaceError(null);
+      const visibleInCurrentTab = !mobileWorkbench
+        && view === "chat"
+        && Boolean(activeTabState?.paneKeys.includes(key));
       navigate({
         view: "chat",
         activeKey: key,
         settingsSection: "overview",
         ...(selectedTemporary ? { temporary: true } : {}),
-      });
-      setMobileSidebarOpen(false);
+      }, { animate: !visibleInCurrentTab, viewed: true, focusComposer: !searchTarget, searchTarget });
     },
-    [navigate, sessions],
+    [activeTabState, deletingKeys, mobileWorkbench, navigate, sessions, view],
   );
 
-  const onCloseTemporaryChat = useCallback((key: string) => {
-    const session = temporarySessionsRef.current[key];
-    if (!session) return;
-    const remaining = temporarySessionList.filter((item) => item.key !== key);
-    const nextSessions = Object.fromEntries(remaining.map((item) => [item.key, item]));
-    temporarySessionsRef.current = nextSessions;
-    setTemporarySessions(nextSessions);
-    client.discardTemporaryChat(session.chatId);
-    if (activeKey === key) {
-      if (remaining.length === 0) setDraftWorkspaceScope(null);
-      setWorkspaceError(null);
-      navigate({
-        view: "chat",
-        activeKey: remaining[0]?.key ?? null,
-        settingsSection: "overview",
-        ...(remaining[0] ? { temporary: true } : {}),
-      }, { replace: true });
-    }
-    setMobileSidebarOpen(false);
-  }, [activeKey, client, navigate, temporarySessionList]);
-
-  const onTogglePin = useCallback(
-    (key: string) => {
-      void updateSidebarState((current) => {
-        const pinned = new Set(current.pinned_keys);
-        if (pinned.has(key)) {
-          pinned.delete(key);
-        } else {
-          pinned.add(key);
-        }
-        return {
-          ...current,
-          pinned_keys: Array.from(pinned),
-        };
-      });
-    },
-    [updateSidebarState],
-  );
-
-  const onRequestRename = useCallback((key: string, label: string) => {
-    setPendingRename({ key, label });
-  }, []);
-
-  const onConfirmRename = useCallback(
-    (title: string) => {
-      if (!pendingRename) return;
-      const key = pendingRename.key;
-      setPendingRename(null);
-      void updateSidebarState((current) => {
-        const titleOverrides = { ...current.title_overrides };
-        const cleaned = title.trim();
-        if (cleaned) {
-          titleOverrides[key] = cleaned;
-        } else {
-          delete titleOverrides[key];
-        }
-        return {
-          ...current,
-          title_overrides: titleOverrides,
-        };
-      });
-    },
-    [pendingRename, updateSidebarState],
-  );
-
-  const onRequestRenameTab = useCallback((key: string, label: string) => {
-    setPendingTabRename({ key, label });
-  }, []);
-
-  const onConfirmTabRename = useCallback((title: string) => {
-    if (!pendingTabRename) return;
-    updateWorkbenchState((current) => (
-      renameWorkbenchTab(current, pendingTabRename.key, title)
-    ));
-    setPendingTabRename(null);
-  }, [pendingTabRename, updateWorkbenchState]);
-
-  const onToggleGroup = useCallback(
-    (groupId: string) => {
-      void updateSidebarState((current) => {
-        const collapsedGroups = { ...current.collapsed_groups };
-        if (groupId === "workspace:chats" || groupId === "date:all") {
-          if (collapsedGroups[groupId] === false) {
-            delete collapsedGroups[groupId];
-          } else {
-            collapsedGroups[groupId] = false;
-          }
-          return {
-            ...current,
-            collapsed_groups: collapsedGroups,
-          };
-        }
-        if (collapsedGroups[groupId]) {
-          delete collapsedGroups[groupId];
-        } else {
-          collapsedGroups[groupId] = true;
-        }
-        return {
-          ...current,
-          collapsed_groups: collapsedGroups,
-        };
-      });
-    },
-    [updateSidebarState],
-  );
-
-  const onRequestRenameProject = useCallback((key: string, label: string) => {
-    setPendingProjectRename({ key, label });
-  }, []);
-
-  const onConfirmProjectRename = useCallback(
-    (title: string) => {
-      if (!pendingProjectRename) return;
-      const key = pendingProjectRename.key;
-      setPendingProjectRename(null);
-      void updateSidebarState((current) => {
-        const projectNameOverrides = { ...current.project_name_overrides };
-        const cleaned = title.trim();
-        if (cleaned) {
-          projectNameOverrides[key] = cleaned;
-        } else {
-          delete projectNameOverrides[key];
-        }
-        return {
-          ...current,
-          project_name_overrides: projectNameOverrides,
-        };
-      });
-    },
-    [pendingProjectRename, updateSidebarState],
-  );
-
-  const onToggleArchive = useCallback(
-    (key: string) => {
-      void updateSidebarState((current) => {
-        const archived = new Set(current.archived_keys);
-        const pinned = current.pinned_keys.filter((item) => item !== key);
-        if (archived.has(key)) {
-          archived.delete(key);
-        } else {
-          archived.add(key);
-        }
-        return {
-          ...current,
-          pinned_keys: pinned,
-          archived_keys: Array.from(archived),
-        };
-      });
-      if (activeKey === key && !sidebarState.archived_keys.includes(key)) {
-        const archived = new Set([...sidebarState.archived_keys, key]);
-        const next = topicSessions.find((session) => !archived.has(session.key));
-        navigate({
-          view: "chat",
-          activeKey: next?.key ?? null,
-          settingsSection: "overview",
-        });
-      }
-    },
-    [activeKey, navigate, sidebarState.archived_keys, topicSessions, updateSidebarState],
-  );
-
-  const onToggleArchived = useCallback(() => {
-    void updateSidebarState((current) => ({
-      ...current,
-      view: {
-        ...current.view,
-        show_archived: !current.view.show_archived,
-      },
-    }));
+  const onTogglePin = useCallback((key: string) => {
+    updateSidebarState(current => ({ ...current, pinned_keys: current.pinned_keys.includes(key)
+      ? current.pinned_keys.filter(pin => pin !== key) : [...current.pinned_keys, key] }));
   }, [updateSidebarState]);
 
+  const {
+    onRequestRename, onRequestRenameTab, onRequestRenameProject, tabRenameDialog,
+    projectRenameDialog,
+  } = useShellRename({
+    t, showToast, updateSidebarState, saveSessionTitle, updateWorkbenchState, nativeSessionKeys,
+  });
+
+  const titleForSession = useCallback((session: ChatSummary) => (
+    sidebarState.title_overrides[session.key]
+    || session.title
+    || deriveTitle(session.preview, t("chat.newChat"))
+  ), [sidebarState.title_overrides, t]);
+
+  const archiveFallback = useRef<{ hash: string } | null>(null);
+  useEffect(() => {
+    if (!localActive || managingConnections || archiveFallback.current?.hash !== window.location.hash) archiveFallback.current = null;
+  }, [activeKey, localActive, managingConnections, view]);
+  useEffect(() => () => { archiveFallback.current = null; }, []);
+
+  function onArchiveMany(keys: string[], archive: boolean) {
+    if (sidebarStateLoading && !sidebarStateLoadError) return;
+    const candidates = new Set(keys);
+    const batch = startArchive(topicSessions.filter(row => candidates.has(row.key)), archive,
+      (affected, value) => client.archiveSessions(affected, value), () => {
+        showToast({ message: t("toast.archiveFailed"), tone: "error", dedupeKey: "archive-failed" });
+      }, navigateForArchive, unsent => {
+        for (const key of forgetOptimisticChats(unsent)) draftStore.delete(key);
+      });
+    if (!batch) return;
+    const { selected, undo, expire, forward } = batch;
+    const notice: ToastNotice = {
+      tone: "success",
+      detail: selected.length === 1 ? titleForSession(selected[0]) : undefined,
+      message: archive
+        ? t(selected.length === 1 ? "toast.archivedSingle" : "toast.archived", { count: selected.length })
+        : t(selected.length === 1 ? "toast.unarchivedSingle" : "toast.unarchived", { count: selected.length }),
+      onExpire: expire,
+      action: { label: t("toast.undo"), run: undo },
+    };
+    if (!forward) {
+      showToast({ ...notice, tone: "pending" });
+      return;
+    }
+    const handle = showToast({ ...notice, persistent: true, tone: "pending" });
+    void forward.then(saved => { if (saved) handle.update(notice); else handle.dismiss(); });
+  }
+
+  const onOverviewIntent = useCallback(() => {
+    void MissionControlView.preload();
+  }, []);
+
+  const onOpenOverview = useCallback((scope?: OverviewScope) => {
+    setSessionSearchOpen(false);
+    setTemporaryChatEnabled(false);
+    if (scope !== undefined) handleOverviewScopeChange(scope);
+    const expand = Boolean(draftStore.get("new:chat", true)?.text.trim());
+    setOverviewRequest(({ id }) => ({ id: id + 1, expand }));
+    if ((scope === undefined || scope === "all") && !sidebarStateLoading && sessionsError === null && topicSessions.length === 0 && temporarySessionList.length === 0) {
+      navigate({ view: "chat", activeKey: null, settingsSection: "overview" });
+      return;
+    }
+    navigate(overviewShellRoute(null));
+  }, [draftStore, handleOverviewScopeChange, navigate, sessionsError, sidebarStateLoading, temporarySessionList.length, topicSessions.length]);
+
   const onOpenSessionSearch = useCallback(() => {
-    setMobileSidebarOpen(false);
     setSessionSearchOpen(true);
   }, []);
 
+  const paneOrigins = useRef({ sessionsByKey, archivedPaneKeys, workbenchState });
+  paneOrigins.current = { sessionsByKey, archivedPaneKeys, workbenchState };
   const onAddPane = useCallback(async () => {
     const tabKey = activeTabKey;
     if (
       !tabKey
       || !activeKey
       || !activeSession
+      || activeSession.kind === "channel"
       || creatingPane
       || (activeTabState?.paneKeys.length ?? 0) >= MAX_WORKBENCH_PANES
       || temporarySessionsRef.current[activeKey]
     ) return;
-    setMobileSidebarOpen(false);
     setSessionSearchOpen(false);
-    setCreatingPane(true);
+    const visit = ++creationNavigation.current;
+    setCreatingPaneKey(activeKey);
     try {
-      const scope = activeWorkspaceScope;
+      const scope = sessionWorkspaceScope ?? workspaces?.default_scope ?? null;
       const chatId = await createChat(scope);
       const paneKey = `websocket:${chatId}`;
-      pendingCreatedSessionKeyRef.current = paneKey;
+      const origin = paneOrigins.current;
+      const target = workbenchTabForPane(origin.workbenchState, activeKey);
+      if (!origin.sessionsByKey.has(activeKey) || origin.archivedPaneKeys.has(activeKey)
+        || target.tabKey !== tabKey || target.tab.paneKeys.length >= MAX_WORKBENCH_PANES) return;
       updateWorkbenchState((current) => addWorkbenchPane(current, activeKey, paneKey));
+      if (visit !== creationNavigation.current) return;
+      pendingCreatedSessionKeyRef.current = paneKey;
       navigate({
         view: "chat",
         activeKey: paneKey,
         settingsSection: "overview",
-      });
+      }, { animate: false });
       if (scope) {
         setWorkspaceOverrides((current) => ({
           ...current,
@@ -2003,123 +838,105 @@ function Shell({
         }));
       }
     } catch (error) {
-      console.error("Failed to create pane", error);
-      if (error instanceof Error && error.message.startsWith("workspace_scope_rejected:")) {
-        setWorkspaceError(t("errors.workspaceScopeRejected.body"));
-      }
+      const detail = error instanceof Error ? error.message : String(error);
+      showToast({ message: t("workbench.addPane"), tone: "error",
+        detail: detail.startsWith("workspace_scope_rejected:") ? t("errors.workspaceScopeRejected.body") : detail });
     } finally {
-      setCreatingPane(false);
+      setCreatingPaneKey(null);
     }
   }, [
     activeKey,
     activeSession,
     activeTabKey,
     activeTabState,
-    activeWorkspaceScope,
+    sessionWorkspaceScope,
+    workspaces?.default_scope,
     createChat,
     creatingPane,
     navigate,
+    showToast,
     t,
     updateWorkbenchState,
   ]);
 
+  const onAttachExistingPane = useCallback((paneKey: string) => {
+    if (
+      !activeKey
+      || !activeSession
+      || activeSession.kind === "channel"
+      || !nativeSessionKeys.has(paneKey)
+      || paneKey === activeKey
+      || (activeTabState?.paneKeys.length ?? 0) >= MAX_WORKBENCH_PANES
+      || temporarySessionsRef.current[activeKey]
+      || !sessionsByKey.has(paneKey)
+      || archivedPaneKeys.has(paneKey)
+    ) return;
+    setSessionSearchOpen(false);
+    updateWorkbenchState((current) => addWorkbenchPane(current, activeKey, paneKey));
+    navigate({
+      view: "chat",
+      activeKey: paneKey,
+      settingsSection: "overview",
+    }, { animate: false });
+  }, [
+    activeKey,
+    activeSession,
+    activeTabState,
+    archivedPaneKeys,
+    nativeSessionKeys,
+    navigate,
+    sessionsByKey,
+    updateWorkbenchState,
+  ]);
+
+  const onDetachActiveWorkbenchPane = useCallback((paneKey: string) => {
+    if (!activeTabKey || !activeTabState || !activeTabState.paneKeys.includes(paneKey)) return;
+    const remaining = activeTabState.paneKeys.filter((key) => key !== paneKey && sessionsByKey.has(key));
+    updateWorkbenchState((current) => (
+      remaining.length <= 1
+        ? dissolveWorkbenchTab(current, activeTabKey)
+        : detachWorkbenchPane(current, activeTabKey, paneKey)
+    ));
+    if (paneKey === activeKey && remaining[0]) {
+      navigate({
+        view: "chat",
+        activeKey: remaining[0],
+        settingsSection: "overview",
+      }, { animate: false });
+    }
+  }, [activeKey, activeTabKey, activeTabState, navigate, sessionsByKey, updateWorkbenchState]);
+
   const onSelectSearchResult = useCallback(
-    (key: string) => {
+    (key: string, target?: SearchMessageTarget) => {
       setSessionSearchOpen(false);
-      onSelectChat(key);
+      onSelectChat(key, target);
     },
     [onSelectChat],
   );
 
-  const onOpenSettings = useCallback((section: SettingsSectionKey = "overview") => {
-    setSessionSearchOpen(false);
-    navigate({ view: shellViewForSettingsSection(section), activeKey, settingsSection: section });
-    setMobileSidebarOpen(false);
-  }, [activeKey, navigate]);
-
-  const onSettingsIntent = useCallback(() => {
-    void loadSettingsView();
-  }, []);
-
-  const onOpenModelSettings = useCallback(() => {
-    onOpenSettings("models");
-  }, [onOpenSettings]);
-
-  const onOpenApps = useCallback(() => {
-    setSessionSearchOpen(false);
-    navigate({ view: "apps", activeKey, settingsSection: "apps" });
-    setMobileSidebarOpen(false);
-  }, [activeKey, navigate]);
-
-  const onOpenAutomations = useCallback(() => {
-    setSessionSearchOpen(false);
-    navigate({ view: "automations", activeKey, settingsSection: "automations" });
-    setMobileSidebarOpen(false);
-  }, [activeKey, navigate]);
-
-  const onOpenChannels = useCallback(() => {
-    setSessionSearchOpen(false);
-    navigate({ view: "channels", activeKey, settingsSection: "channels" });
-    setMobileSidebarOpen(false);
-  }, [activeKey, navigate]);
-
-  const onOpenSkills = useCallback(() => {
-    setSessionSearchOpen(false);
-    navigate({ view: "skills", activeKey, settingsSection: "skills" });
-    setMobileSidebarOpen(false);
-  }, [activeKey, navigate]);
-
-  useEffect(() => {
-    const actions = { newChat: onNewChat, search: onOpenSessionSearch, apps: onOpenApps,
-      skills: onOpenSkills, automations: onOpenAutomations, channels: onOpenChannels, settings: () => onOpenSettings() };
-    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      const action = matchSidebarShortcut(event);
-      if (!action) return;
-      event.preventDefault();
-      actions[action]();
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onNewChat, onOpenSessionSearch, onOpenApps, onOpenSkills, onOpenAutomations, onOpenChannels, onOpenSettings]);
-
-  const onSettingsSectionChange = useCallback(
-    (section: SettingsSectionKey) => {
-      navigate({
-        view: shellViewForSettingsSection(section),
-        activeKey,
-        settingsSection: section,
-      });
-    },
-    [activeKey, navigate],
-  );
-
   const onBackToChat = useCallback(() => {
-    setMobileSidebarOpen(false);
     const nextKey = (() => {
       if (!activeKey) return null;
+      if (temporarySessionsRef.current[activeKey]) return activeKey;
       if (topicSessions.some((session) => session.key === activeKey)) return activeKey;
-      return topicSessions[0]?.key ?? null;
+      return null;
     })();
+    if (!nextKey && topicSessions.length > 0) {
+      navigate(overviewShellRoute(null));
+      return;
+    }
     navigate({
       view: "chat",
       activeKey: nextKey,
+      temporary: Boolean(nextKey && temporarySessionsRef.current[nextKey]),
       settingsSection: "overview",
-    });
+    }, { viewed: true });
   }, [activeKey, navigate, topicSessions]);
 
-  const onRestart = useCallback(() => {
-    const chatId = activeSession?.chatId ?? client.defaultChatId;
-    if (!chatId) return;
-    restartSawDisconnectRef.current = false;
-    setIsRestarting(true);
-    rememberRestartRoute();
-    try {
-      window.localStorage.setItem(RESTART_STARTED_KEY, String(Date.now()));
-    } catch {
-      // ignore storage errors
-    }
-    void client.sendSystemCommand(chatId, "/restart").catch(() => {});
-  }, [activeSession?.chatId, client]);
+  useShellShortcuts({
+    localActive, managingConnections, activeKey, view, sessionSearchOpen, setSessionSearchOpen,
+    onNewChat, onOpenOverview, onOpenSettings, onOpenApps, onOpenAutomations, onBackToChat,
+  });
 
   useEffect(() => {
     return client.onRuntimeModelUpdate((modelName) => {
@@ -2128,422 +945,163 @@ function Shell({
   }, [client, onModelNameChange]);
 
   useEffect(() => {
-    return client.onRunStatus((chatId, startedAt) => {
-      if (startedAt != null) {
-        const nextRunning = new Set(runningChatIdsRef.current);
-        nextRunning.add(chatId);
-        runningChatIdsRef.current = nextRunning;
-        setRunningChatIds(nextRunning);
-        setUpdatedChatIds((current) => {
-          if (!current.has(chatId)) return current;
-          const next = new Set(current);
-          next.delete(chatId);
-          return next;
-        });
-        return;
-      }
-
-      if (!runningChatIdsRef.current.has(chatId)) return;
-      const nextRunning = new Set(runningChatIdsRef.current);
-      nextRunning.delete(chatId);
-      runningChatIdsRef.current = nextRunning;
-      setRunningChatIds(nextRunning);
-      if (
-        Object.values(temporarySessionsRef.current).some(
-          (session) => session.chatId === chatId,
-        )
-      ) return;
-      setUpdatedChatIds((current) => {
-        const next = new Set(current);
-        if (activeChatIdRef.current === chatId) {
-          next.delete(chatId);
-        } else {
-          next.add(chatId);
-        }
-        return next;
-      });
+    const clearUpdate = (chatId: string) => setUpdatedChatIds((current) => {
+      if (!current.has(chatId)) return current;
+      const next = new Set(current);
+      next.delete(chatId);
+      return next;
     });
-  }, [client]);
-
-  useEffect(() => {
-    let wasOpen = client.status === "open";
-    return client.onStatus((status) => {
-      if (status === "open") {
-        wasOpen = true;
-        return;
-      }
-      if (!wasOpen) return;
-      wasOpen = false;
-      if (Object.keys(temporarySessionsRef.current).length === 0) return;
-      temporarySessionsRef.current = {};
-      setTemporarySessions({});
-      if (readShellRoute().temporary) {
-        navigate(defaultShellRoute(), { replace: true });
-      }
+    runStore.getActiveSnapshot().forEach(clearUpdate);
+    return runStore.subscribeActive((chatId, active) => {
+      if (active) clearUpdate(chatId);
+      else recordThreadUpdate(chatId);
     });
-  }, [client, navigate]);
+  }, [runStore, recordThreadUpdate]);
 
-  useEffect(() => {
-    return client.onStatus((status) => {
-      const startedAt = (() => {
-        try {
-          return Number(window.localStorage.getItem(RESTART_STARTED_KEY) ?? "0");
-        } catch {
-          return 0;
-        }
-      })();
-      if (!startedAt) return;
-      if (status !== "open") {
-        restartSawDisconnectRef.current = true;
-        return;
-      }
-      const elapsedMs = Date.now() - startedAt;
-      if (!restartSawDisconnectRef.current && elapsedMs < 1500) return;
-      try {
-        window.localStorage.removeItem(RESTART_STARTED_KEY);
-        window.localStorage.removeItem(RESTART_ROUTE_KEY);
-      } catch {
-        // ignore storage errors
-      }
-      setIsRestarting(false);
-      setRestartToast(t("app.restart.completed", { seconds: (elapsedMs / 1000).toFixed(1) }));
-      window.setTimeout(() => setRestartToast(null), 3_500);
-    });
-  }, [client, t]);
+  useTemporaryChatDisconnect(temporary, { client, filePreviewStore, temporarySessionsRef, showToast, t });
+
+  const { isRestarting, onRestart } = useGatewayRestart({
+    t, showToast, client, getToken, setSettingsSnapshot, settingsRefreshGenerationRef,
+    activeSession,
+  });
 
   const onTurnEnd = useDeferredTitleRefresh(
     temporaryChatActive ? null : activePaneSession,
     refresh,
   );
 
-  const onConfirmDelete = useCallback(async () => {
-    if (!pendingDelete) return;
-    const items = pendingDelete.items;
-    const deletingKeys = new Set(items.map((item) => item.key));
-    const hasAutomations = (pendingDelete.automations?.length ?? 0) > 0;
-    const deletingActive = activeKey !== null && deletingKeys.has(activeKey);
-    const currentIndex = topicSessions.findIndex((s) => s.key === activeKey);
-    const availableKeys = new Set(topicSessions.map((session) => session.key));
-    const siblingFallbackKey = deletingActive
-      ? activeTabState?.paneKeys.find((key) => (
-          !deletingKeys.has(key) && availableKeys.has(key)
-        )) ?? null
-      : null;
-    const fallbackKey = deletingActive
-      ? (
-          siblingFallbackKey
-          ?? topicSessions.slice(currentIndex + 1).find((session) => (
-            !deletingKeys.has(session.key)
-          ))?.key
-          ?? topicSessions.slice(0, Math.max(0, currentIndex)).reverse().find((session) => (
-            !deletingKeys.has(session.key)
-          ))?.key
-          ?? null
-        )
-      : activeKey;
-    try {
-      for (let index = 0; index < items.length; index += 1) {
-        const item = items[index];
-        const result = await deleteChat(
-          item.key,
-          hasAutomations ? { deleteAutomations: true } : undefined,
-        );
-        if (result.blocked_by_automations) {
-          setPendingDelete({
-            items: items.slice(index),
-            automations: result.automations ?? [],
-          });
-          return;
-        }
-      }
-      setPendingDelete(null);
-      if (deletingActive) {
-        navigate({
-          view: "chat",
-          activeKey: fallbackKey,
-          settingsSection: "overview",
-        }, { replace: true });
-      }
-    } catch (e) {
-      console.error("Failed to delete session", e);
-    }
-  }, [pendingDelete, deleteChat, activeKey, activeTabState, navigate, topicSessions]);
-
-  const onRequestDeleteMany = useCallback(async (items: SidebarDeleteItem[]) => {
-    const uniqueItems = Array.from(new Map(items.map((item) => [item.key, item])).values());
-    if (uniqueItems.length === 0) return;
-    const automationResults = await Promise.allSettled(
-      uniqueItems.map((item) => getSessionAutomations(item.key)),
-    );
-    const automations = automationResults.flatMap((result) => (
-      result.status === "fulfilled" ? result.value : []
-    ));
-    setPendingDelete({ items: uniqueItems, automations });
-  }, [getSessionAutomations]);
-
-  const onRequestDelete = useCallback((key: string, label: string) => {
-    void onRequestDeleteMany([{ key, label }]);
-  }, [onRequestDeleteMany]);
-
-  const visiblePairingRequests = useMemo(
-    () => {
-      const now = Date.now();
-      return pairingRequests.filter((request) => {
-        const snoozedUntil = snoozedPairingCodes.get(request.code);
-        return !snoozedUntil || snoozedUntil <= now;
-      });
-    },
-    [pairingRequests, snoozedPairingCodes],
-  );
-
-  const onPairingAction = useCallback(
-    async (action: "approve" | "deny", code: string) => {
-      setPairingBusyCode(code);
-      setPairingError(null);
-      try {
-        const payload = await runPairingAction(client, action, code);
-        setPairingRequests(Array.isArray(payload.requests) ? payload.requests : []);
-        setSnoozedPairingCodes((current) => {
-          if (!current.has(code)) return current;
-          const next = new Map(current);
-          next.delete(code);
-          return next;
-        });
-      } catch (e) {
-        setPairingError((e as Error).message);
-        void refreshPairingRequests();
-      } finally {
-        setPairingBusyCode(null);
-      }
-    },
-    [client, refreshPairingRequests],
-  );
-
-  const onDismissPairingRequest = useCallback((code: string) => {
-    setSnoozedPairingCodes((current) => {
-      const snoozedUntil = Date.now() + PAIRING_DISMISS_SNOOZE_MS;
-      if (current.get(code) === snoozedUntil) return current;
-      const next = new Map(current);
-      next.set(code, snoozedUntil);
-      return next;
-    });
-  }, []);
-
-  const titleForSession = useCallback((session: ChatSummary) => (
-    sidebarState.title_overrides[session.key]
-    || session.title
-    || deriveTitle(session.preview, t("chat.newChat"))
-  ), [sidebarState.title_overrides, t]);
-
-  const automaticSidebarSort = sidebarState.view.sort === "manual"
-    ? "updated_desc"
-    : sidebarState.view.sort;
-  const orderedWorkbenchTabs = useMemo(() => {
-    const orderedSessions = sortSessions(
-      sessions,
-      automaticSidebarSort,
-      sidebarState.title_overrides,
-      sidebarState.session_order,
-    );
-    const updatedAtByKey = new Map(sessions.map((session) => [
-      session.key,
-      session.updatedAt ?? session.createdAt,
-    ]));
-    return orderWorkbenchTabs(
-      workbenchState,
-      orderedSessions.map((session) => session.key),
-      updatedAtByKey,
-    );
-  }, [
-    automaticSidebarSort,
-    sessions,
-    sidebarState.session_order,
-    sidebarState.title_overrides,
-    workbenchState,
-  ]);
-  const orderedWorkbenchTabsByKey = useMemo(
-    () => new Map(orderedWorkbenchTabs.map((tab) => [tab.tabKey, tab])),
-    [orderedWorkbenchTabs],
-  );
-  const sidebarTabPresentations = useMemo(() => {
-    const sessionsByKey = new Map(sessions.map((session) => [session.key, session]));
-    return orderedWorkbenchTabs.flatMap((tab) => {
-      const anchorKey = tab.tab.paneKeys.find((key) => sessionsByKey.has(key))
-        ?? tab.paneKeys[0];
-      const anchor = sessionsByKey.get(anchorKey);
-      if (!anchor) return [];
-      const title = tab.tab.title ?? titleForSession(anchor);
-      const visible = tab.tab.explicit || tab.paneKeys.length > 1;
-      const rowKey = visible ? tab.tabKey : tab.paneKeys[0];
-      return [{
-        orderedTab: tab,
-        rowKey,
-        title,
-        session: visible
-          ? {
-              ...anchor,
-              key: tab.tabKey,
-              chatId: `workbench-tab:${tab.tabKey}`,
-              title,
-              preview: "",
-              updatedAt: tab.updatedAt,
-            }
-          : anchor,
-      }];
-    });
-  }, [orderedWorkbenchTabs, sessions, titleForSession]);
-  const sidebarTopicSessions = useMemo(
-    () => sidebarTabPresentations.map((presentation) => presentation.session),
-    [sidebarTabPresentations],
-  );
+  const onRequestDeleteMany = useSessionDeletion({
+    t, showToast, deleteChat, activeKey, view, setDeletingKeys, topicSessions, filePreviewStore,
+    navigate, activeTabState, draftStore,
+  });
 
   const headerTitle = temporaryChatActive
     ? deriveTemporaryChatTitle(activeSession?.preview, t("temporaryChat.title"))
     : activeSession
     ? titleForSession(activeSession)
     : t("app.brand");
-  const workbenchPaneSessions = useMemo(() => {
-    if (!activeTabState) return [];
-    const byKey = new Map(sessions.map((session) => [session.key, session]));
-    const sortedPaneKeys = activeTabKey
-      ? orderedWorkbenchTabsByKey.get(activeTabKey)?.paneKeys ?? activeTabState.paneKeys
-      : activeTabState.paneKeys;
-    const paneKeys = [
-      ...activeTabState.layoutPaneKeys.filter((key) => byKey.has(key)),
-      ...sortedPaneKeys.filter((key) => !activeTabState.layoutPaneKeys.includes(key)),
-    ];
-    return paneKeys
-      .map((key) => byKey.get(key))
-      .filter((session): session is ChatSummary => session !== undefined);
-  }, [activeTabKey, activeTabState, orderedWorkbenchTabsByKey, sessions]);
-  const paneChromeEnabled = Boolean(
-    activeKey && activeSession && !temporaryChatActive && activeTabState,
-  );
-  const activeTabVisible = Boolean(
-    activeTabState
-    && (activeTabState.explicit || activeTabState.paneKeys.length > 1),
-  );
-  const renderedWorkbenchPanes = useMemo(() => {
-    if (paneChromeEnabled) {
-      return workbenchPaneSessions.map((session) => ({
-        key: session.key,
-        reactKey: session.key === activeTabState?.paneKeys[0]
-          ? "tab-root"
-          : `pane:${session.key}`,
-        title: titleForSession(session),
-      }));
-    }
-    return [{
-      key: activeKey ?? "new-topic",
-      reactKey: "tab-root",
-      title: headerTitle,
-    }];
-  }, [
-    activeKey,
-    activeTabState?.paneKeys,
-    headerTitle,
-    paneChromeEnabled,
-    titleForSession,
-    workbenchPaneSessions,
-  ]);
-  const renderedActivePaneKey = activeKey ?? renderedWorkbenchPanes[0].key;
-  const renderedWorkbenchLayout = paneChromeEnabled && activeTabState
-    ? activeTabState.layout
-    : "columns";
-  const renderedWorkbenchSplitRatios = paneChromeEnabled && activeTabState
-    ? activeTabState.splitRatios
-    : [];
-  const sidebarPaneGroups = useMemo(() => {
-    const sessionsByKey = new Map(sessions.map((session) => [session.key, session]));
-    return Object.fromEntries(sidebarTabPresentations.map((presentation) => {
-      const orderedTab = presentation.orderedTab;
-      const panes = orderedTab.paneKeys
-        .map((key) => sessionsByKey.get(key))
-        .filter((session): session is ChatSummary => session !== undefined)
-        .map((session) => ({
-          key: session.key,
-          chatId: session.chatId,
-          title: titleForSession(session),
-          handle: session.handle,
-        }));
-      return [presentation.rowKey, {
-        tabKey: orderedTab.tabKey,
-        title: presentation.title,
-        activePaneKey: activeKey && orderedTab.paneKeys.includes(activeKey)
-          ? activeKey
-          : orderedTab.paneKeys[0],
-        visible: orderedTab.tab.explicit || orderedTab.paneKeys.length > 1,
-        panes,
-      }];
-    }));
-  }, [
-    activeKey,
-    sessions,
-    sidebarTabPresentations,
-    titleForSession,
-  ]);
-  const activePaneLimitReached = Boolean(
-    activeTabState && activeTabState.paneKeys.length >= MAX_WORKBENCH_PANES,
-  );
+
+  const {
+    workbenchPaneSessions, paneChromeEnabled, activeTabVisible, renderedWorkbenchPanes,
+    renderedActivePaneKey, renderedWorkbenchLayout, renderedWorkbenchSplitRatios, paneGroups,
+    activePaneLimitReached,
+  } = useVisiblePanes({
+    activeKey: chatActiveKey, workbenchState, nativeSessionKeys, temporaryChatActive, activeSession,
+    activeTabState, openingPaneKey, sessionsByKey, titleForSession, headerTitle,
+  });
 
   const onActivateWorkbenchPane = useCallback((paneKey: string) => {
     onSelectChat(paneKey);
   }, [onSelectChat]);
 
+  const onOpenSubagentChat = useCallback(async (
+    sessionKey: string,
+    initialMessage?: SubagentHandoffMessage,
+    beforeNavigate?: () => void,
+  ) => {
+    pendingCreatedSessionKeyRef.current = sessionKey;
+    const chatId = sessionKey.startsWith("websocket:")
+      ? sessionKey.slice("websocket:".length)
+      : null;
+    try {
+      await refresh();
+    } catch {
+      // Proceed even if catalog refresh fails transiently; deep-link hydration will still load.
+    }
+    const route: ShellRoute = {
+      view: "chat",
+      activeKey: sessionKey,
+      settingsSection: "overview",
+    };
+    transitionSession(() => {
+      beforeNavigate?.();
+      if (chatId && initialMessage) {
+        setPendingAutomationMessage({
+          id: `subagent-handoff:${chatId}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
+          chatId,
+          content: initialMessage.content,
+          images: initialMessage.images,
+          options: initialMessage.options,
+        });
+      }
+      commitNavigation(route, { viewed: true, focusComposer: true });
+    }, true, "promote-subagent");
+  }, [commitNavigation, refresh]);
+
   const onSelectSidebarTab = useCallback((tabKey: string) => {
     const tab = workbenchTab(workbenchState, tabKey);
     if (!tab) return;
+    const visiblePaneKeys = tab.paneKeys.filter((key) => nativeSessionKeys.has(key) && sessionsByKey.has(key));
     const rememberedPaneKey = lastActivePaneByTabRef.current.get(tabKey);
-    onSelectChat(
-      rememberedPaneKey && tab.paneKeys.includes(rememberedPaneKey)
-        ? rememberedPaneKey
-        : tab.paneKeys[0],
-    );
-  }, [onSelectChat, workbenchState]);
+    const paneKey = rememberedPaneKey && visiblePaneKeys.includes(rememberedPaneKey)
+      ? rememberedPaneKey
+      : visiblePaneKeys[0];
+    if (paneKey) onSelectChat(paneKey);
+  }, [nativeSessionKeys, sessionsByKey, onSelectChat, workbenchState]);
 
-  const onSelectSidebarItem = useCallback((key: string) => {
-    if (
-      temporarySessionsRef.current[key]
-      || sessions.some((session) => session.key === key)
-    ) {
-      onSelectChat(key);
-      return;
+  const onCreateWorkbenchTab = useCallback(async (paneKey: string) => {
+    const anchor = sessionsByKey.get(paneKey);
+    if (!anchor || anchor.kind === "channel" || creatingPane) return;
+    const visit = ++creationNavigation.current;
+    setCreatingPaneKey(paneKey);
+    try {
+      const scope = workspaceOverrides[anchor.chatId] ?? anchor.workspaceScope ?? workspaces?.default_scope ?? null;
+      const chatId = await createChat(scope);
+      const newPaneKey = `websocket:${chatId}`;
+      updateWorkbenchState((current) => addWorkbenchPane(current, paneKey, newPaneKey));
+      if (visit !== creationNavigation.current) return;
+      pendingCreatedSessionKeyRef.current = newPaneKey;
+      navigate({ view: "chat", activeKey: newPaneKey, settingsSection: "overview" }, { animate: false });
+      if (scope) {
+        setWorkspaceOverrides((current) => ({ ...current, [chatId]: normalizeWorkspaceScope(scope) }));
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      showToast({ message: t("workbench.addPane"), tone: "error",
+        detail: detail.startsWith("workspace_scope_rejected:") ? t("errors.workspaceScopeRejected.body") : detail });
+    } finally {
+      setCreatingPaneKey(null);
     }
-    onSelectSidebarTab(key);
-  }, [onSelectChat, onSelectSidebarTab, sessions]);
+  }, [createChat, creatingPane, navigate, sessionsByKey, showToast, t, updateWorkbenchState, workspaceOverrides, workspaces?.default_scope]);
 
-  const onSelectSidebarPane = useCallback((_tabKey: string, paneKey: string) => {
-    onSelectChat(paneKey);
-  }, [onSelectChat]);
+  const onCreateWorkbenchGroup = useCallback((paneKeys: string[]) => {
+    const valid = paneKeys.filter(key => nativeSessionKeys.has(key)).slice(0, MAX_WORKBENCH_PANES);
+    if (valid.length < 2) return;
+    updateWorkbenchState((current) => {
+      let next = createWorkbenchTab(current, valid[0]);
+      const tabKey = workbenchTabForPane(next, valid[0]).tabKey;
+      for (let i = 1; i < valid.length; i += 1) {
+        next = attachWorkbenchPane(next, tabKey, valid[i]);
+      }
+      return next;
+    });
+    onSelectChat(valid[0]);
+  }, [nativeSessionKeys, onSelectChat, updateWorkbenchState]);
 
-  const onDetachWorkbenchPane = useCallback((tabKey: string, paneKey: string) => {
+  const onAttachPanesToTab = useCallback((tabKey: string, paneKeys: string[]) => {
+    updateWorkbenchState((current) => {
+      let next = current;
+      for (const paneKey of paneKeys) {
+        if (nativeSessionKeys.has(paneKey)) next = attachWorkbenchPane(next, tabKey, paneKey);
+      }
+      return next;
+    });
+  }, [nativeSessionKeys, updateWorkbenchState]);
+
+  const onDetachPaneFromTab = useCallback((tabKey: string, paneKey: string) => {
     updateWorkbenchState((current) => detachWorkbenchPane(current, tabKey, paneKey));
-  }, [updateWorkbenchState]);
-
-  const onCreateWorkbenchTab = useCallback((paneKey: string) => {
-    updateWorkbenchState((current) => createWorkbenchTab(current, paneKey));
   }, [updateWorkbenchState]);
 
   const onDissolveWorkbenchTab = useCallback((tabKey: string) => {
     updateWorkbenchState((current) => dissolveWorkbenchTab(current, tabKey));
   }, [updateWorkbenchState]);
 
-  const onAttachWorkbenchPane = useCallback((
-    paneKey: string,
-    tabKey: string,
-  ) => {
-    updateWorkbenchState((current) => {
-      const target = workbenchTab(current, tabKey);
-      if (
-        !target
-        || (!target.explicit && target.paneKeys.length < 2)
-        || (!target.paneKeys.includes(paneKey) && target.paneKeys.length >= MAX_WORKBENCH_PANES)
-      ) return current;
-      return attachWorkbenchPane(current, tabKey, paneKey);
-    });
-  }, [updateWorkbenchState]);
-
   useEffect(() => {
+    if (!localActive) return;
+    if (view === "overview") {
+      document.title = t("app.documentTitle.base");
+      return;
+    }
     if (view === "settings") {
       document.title = t("app.documentTitle.chat", {
         title: t("settings.sidebar.title"),
@@ -2562,93 +1120,96 @@ function Shell({
       });
       return;
     }
-    if (view === "channels") {
-      document.title = t("app.documentTitle.chat", { title: t("settings.nav.channels") });
-      return;
-    }
-    if (view === "skills") {
-      document.title = t("app.documentTitle.chat", {
-        title: t("settings.nav.skills", { defaultValue: "Skills" }),
-      });
+    if (view === "remote") {
+      document.title = t("app.documentTitle.chat", { title: t("remote.title") });
       return;
     }
     document.title = activeSession
       ? t("app.documentTitle.chat", { title: headerTitle })
       : t("app.documentTitle.base");
-  }, [activeSession, headerTitle, i18n.resolvedLanguage, t, view]);
+  }, [localActive, activeSession, headerTitle, i18n.resolvedLanguage, t, view]);
 
-  const pinnedPaneKeys = useMemo(
-    () => new Set(sidebarState.pinned_keys),
-    [sidebarState.pinned_keys],
-  );
-  const archivedPaneKeys = useMemo(
-    () => new Set(sidebarState.archived_keys),
-    [sidebarState.archived_keys],
-  );
-  const sidebarPinnedTabKeys = useMemo(() => sidebarTabPresentations
-    .filter(({ orderedTab }) => orderedTab.paneKeys.some((key) => pinnedPaneKeys.has(key)))
-    .map(({ rowKey }) => rowKey), [pinnedPaneKeys, sidebarTabPresentations]);
-  const sidebarArchivedTabKeys = useMemo(() => sidebarTabPresentations
-    .filter(({ orderedTab }) => orderedTab.paneKeys.every((key) => archivedPaneKeys.has(key)))
-    .map(({ rowKey }) => rowKey), [archivedPaneKeys, sidebarTabPresentations]);
-  const activeSidebarKey = activeTabKey
-    ? sidebarTabPresentations.find(({ orderedTab }) => (
-        orderedTab.tabKey === activeTabKey
-      ))?.rowKey ?? activeKey
-    : activeKey;
+  const visiblePins = useMemo(() => archivePins.filter((key) => !archivedPaneKeys.has(key)),
+    [archivedPaneKeys, archivePins]);
 
-  const sidebarProps = {
-    sessions: sidebarTopicSessions,
-    temporarySessions: temporarySessionList,
-    activeKey: view === "chat"
-      ? (temporaryChatActive ? activeKey : activeSidebarKey)
-      : null,
-    loading,
-    newChatActive: view === "chat" && activeKey === null,
-    onNewChat,
-    onSelect: onSelectSidebarItem,
-    onCloseTemporaryChat,
-    onRequestDelete,
-    onRequestDeleteMany,
-    onTogglePin,
-    onRequestRename,
-    onToggleArchive,
-    onRequestRenameTab,
-    paneGroups: sidebarPaneGroups,
-    onSelectPane: onSelectSidebarPane,
-    onCreateTab: mobileWorkbench ? undefined : onCreateWorkbenchTab,
-    onDetachPane: mobileWorkbench ? undefined : onDetachWorkbenchPane,
-    onDissolveTab: mobileWorkbench ? undefined : onDissolveWorkbenchTab,
-    onAttachPane: mobileWorkbench ? undefined : onAttachWorkbenchPane,
-    onToggleGroup,
-    onRequestRenameProject,
-    onNewChatInProject,
-    onOpenSettings,
-    onOpenApps,
-    onOpenAutomations,
-    onOpenChannels,
-    onOpenSkills,
-    onSettingsIntent,
-    onOpenSearch: onOpenSessionSearch,
-    activeUtility: view === "apps" || view === "automations" || view === "skills" || view === "channels" ? view : null,
-    onToggleArchived,
-    pinnedKeys: sidebarPinnedTabKeys,
-    archivedKeys: sidebarArchivedTabKeys,
-    pinnedPaneKeys: sidebarState.pinned_keys,
-    archivedPaneKeys: sidebarState.archived_keys,
-    sessionOrder: sidebarState.session_order,
-    titleOverrides: sidebarState.title_overrides,
-    projectNameOverrides: sidebarState.project_name_overrides,
-    collapsedGroups: sidebarState.collapsed_groups,
-    runningChatIds: runningChatIdList,
-    updatedChatIds: updatedChatIdList,
-    recoveryChatIds: recoveryChatIdList,
-    viewState: { ...sidebarState.view, sort: automaticSidebarSort },
-    showArchived: sidebarState.view.show_archived,
-    archivedCount: sidebarArchivedTabKeys.length,
-    defaultWorkspacePath: workspaces?.default_scope.project_path ?? null,
-  };
-  const hostSidebarFlowWidth = hostSidebarOpen ? sidebarWidth : SIDEBAR_RAIL_WIDTH;
+  const sessionIntelligence = useMemo(
+    () => buildSessionIntelligence(sidebarStateLoading ? [] : topicSessions, {
+      pinnedKeys: visiblePins,
+      archivedKeys,
+      runningChatIds: runningChatIdList,
+      updatedChatIds: updatedChatIdList,
+      recoveryChatIds: recoveryChatIdList,
+      titleOverrides: sidebarState.title_overrides,
+      projectNameOverrides: sidebarState.project_name_overrides,
+      automationCountsByKey,
+      paneGroups,
+      activeKey: chatVisible ? activeKey : null,
+      defaultWorkspacePath: workspaces?.default_scope.project_path ?? null,
+      generalLabel: t("chat.groups.all", { defaultValue: "Topics" }),
+      channelLabel: platform => channelPlatformLabel(t, platform),
+      fallbackTitle: t("chat.newChat"),
+    }),
+    [
+      activeKey,
+      archivedKeys,
+      automationCountsByKey,
+      recoveryChatIdList,
+      runningChatIdList,
+      paneGroups,
+      sidebarState.project_name_overrides,
+      sidebarState.title_overrides,
+      sidebarStateLoading,
+      t,
+      topicSessions,
+      updatedChatIdList,
+      chatVisible,
+      visiblePins,
+      workspaces?.default_scope.project_path,
+    ],
+  );
+  sessionProjectsRef.current = sessionIntelligence.projects;
+
+  const temporaryDialogues = useMemo(() => temporarySessionList.map((session): TemporaryDialogue => ({
+    session, title: deriveTemporaryChatTitle(session.preview, t("temporaryChat.title")),
+    attention: runningChatIds.has(session.chatId) ? "running" : "idle",
+  })), [temporarySessionList, t, runningChatIds]);
+  const activeDialogues = useActiveDialogues(client, {
+    catalog: sessionIntelligence.byKey, temporary: temporaryDialogues, feed: dialogueFeed,
+    deleting: deletingKeys, archived: archivedPaneKeys, updatedChatIds, visible: visibleSessionKeys,
+    fallbackTitle: t("chat.newChat"),
+  });
+
+  function navigateForArchive(keys: string[]) {
+    const route = readShellRoute();
+    if (!localActive || managingConnections || route.view !== "chat" || !route.activeKey || !keys.includes(route.activeKey)) return;
+    const sibling = activeTabState?.paneKeys.find(key => !keys.includes(key) && !archivedPaneKeys.has(key) && sessionsByKey.has(key));
+    const projectId = sessionIntelligence.byKey.get(route.activeKey)?.project.id;
+    const remaining = activeDialogues.filter(({ key }) => !keys.includes(key) && (sessionsByKey.has(key) || temporarySessions[key]));
+    const sameProject = remaining.filter(({ key }) => projectId && sessionIntelligence.byKey.get(key)?.project.id === projectId);
+    const next = sibling ?? sameProject.find(({ reason }) => reason === "recovery" || reason === "updated")?.key
+      ?? sameProject[0]?.key ?? remaining[0]?.key;
+    navigate(next ? { view: "chat", activeKey: next, settingsSection: "overview" } : overviewShellRoute(null), { animate: false });
+    const fallback = { hash: window.location.hash };
+    archiveFallback.current = fallback;
+    return () => {
+      if (archiveFallback.current === fallback && window.location.hash === fallback.hash) navigate(route, { animate: false, replace: true });
+    };
+  }
+
+  const activeEnrichedSession = useMemo(
+    () => (chatActiveKey && !temporaryChatActive ? sessionIntelligence.byKey.get(chatActiveKey) ?? null : null),
+    [chatActiveKey, sessionIntelligence.byKey, temporaryChatActive],
+  );
+
+  const availableUpdate = localActive && !isNativeRuntime(effectiveRuntimeSurface)
+    && versionCheck.result?.type === "update" && versionCheck.result.latestVersion !== versionCheck.dismissedVersion
+    ? {
+        version: versionCheck.result.latestVersion,
+        onDismiss: versionCheck.dismiss,
+        onRequestUpdate: updateFlow.open,
+        installationMethod: updateFlow.pending ? null : versionCheck.installationMethod,
+      }
+    : undefined;
 
   useEffect(() => {
     document.documentElement.classList.toggle("native-host", showHostChrome);
@@ -2659,362 +1220,375 @@ function Shell({
 
   return (
     <ThemeProvider theme={theme}>
+      <ChannelPairingProvider>
+      <StarPrompt ready={localActive && !managingConnections && !loading && !sidebarStateLoading} />
       <div
+        data-workspace-shell=""
         className={cn(
-          "relative h-full w-full overflow-hidden",
+          "relative flex h-full w-full flex-col overflow-hidden",
           showHostChrome && "host-window-shell",
         )}
       >
-        {showHostChrome ? (
-          <HostChrome
-            rightAction={
-              view === "chat" ? undefined : (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  aria-label={t("thread.header.toggleTheme")}
-                  onClick={toggle}
-                  className="h-8 w-8 rounded-full text-muted-foreground/85 hover:bg-accent/40 hover:text-foreground"
-                >
-                  {theme === "dark" ? (
-                    <Sun className="h-4 w-4" />
-                  ) : (
-                    <Moon className="h-4 w-4" />
-                  )}
-                </Button>
-              )
-            }
-          />
-        ) : null}
-        <div
-          className={cn(
-            "relative flex h-full w-full overflow-hidden",
-          )}
-        >
-          {/* Host sidebar: in normal flow, so the thread area width stays honest. */}
-          {showMainSidebar ? (
-            <aside
-              data-testid="host-sidebar-flow"
-              data-resizing={sidebarDragging || undefined}
-              id="main-sidebar"
-              className={cn(
-                "group/sidebar relative z-20 hidden shrink-0 overflow-hidden lg:block",
-                sidebarDragging ? "select-none" : "transition-[width] duration-300 ease-out motion-reduce:transition-none",
-              )}
-              style={{
-                width: hostSidebarFlowWidth,
-              }}
-            >
-              <div
-                className={cn(
-                  "absolute inset-y-0 left-0 h-full w-full overflow-hidden",
-                  showHostChrome
-                    ? "host-sidebar-glass"
-                    : "bg-sidebar",
-                )}
-              >
-                <Sidebar
-                  {...sidebarProps}
-                  collapsed={!hostSidebarOpen}
-                  hostChromeInset={showHostChrome}
-                  onExpand={openHostSidebar}
-                />
-              </div>
-              <SidebarResizeHandle
-                width={sidebarWidth}
-                open={hostSidebarOpen}
-                onDraggingChange={setSidebarDragging}
-                onResize={(width, open) => {
-                  if (open) setSidebarWidth(width);
-                  setHostSidebarOpen(open);
-                }}
-              />
-            </aside>
-          ) : null}
+        <WorkspaceTopBar
+          view={managingConnections ? "remote" : view}
+          activeSettingsSection={settingsInitialSection}
+          intelligence={sessionIntelligence}
+          activeDialogues={activeDialogues}
+          mobile={mobileWorkbench}
+          temporarySessions={sidebarStateLoading ? [] : temporarySessionList}
+          activeSession={activeEnrichedSession}
+          activeTemporaryTitle={temporaryChatActive ? headerTitle : null}
+          activeTemporaryKey={activeTemporarySession?.key}
+          visibleSessionKeys={visibleSessionKeys}
+          groupPanes={workbenchPaneSessions.flatMap(session => sessionIntelligence.byKey.get(session.key) ?? [])}
+          theme={theme}
+          hostChromeInset={showHostChrome}
+          availableUpdate={availableUpdate}
+          onOpenOverview={onOpenOverview}
+          onBackToChat={managingConnections ? () => remoteConnections?.closeManagement() : onBackToChat}
+          onSelectSession={onSelectChat}
+          onTogglePinActiveDialogue={toggleActiveDialoguePin}
+          onDetachPane={onDetachActiveWorkbenchPane}
+          onCloseTemporaryChat={onCloseTemporaryChat}
+          onRequestRename={onRequestRename}
+          onNewChat={onNewChat}
+          onNewChatInProject={onNewChatInProject}
+          onArchiveSession={(key, archive) => onArchiveMany([key], archive)}
+          onDismissNewChat={renderChat && !activeKey && !temporaryChatEnabled && !managingConnections && draftWorkspaceScope !== null ? onDismissNewChat : undefined}
+          onOpenSearch={onOpenSessionSearch}
+          onOpenApps={() => (!managingConnections && view === "apps" && settingsInitialSection === "apps" ? onBackToChat() : onOpenApps())}
+          onOpenSkills={() => (!managingConnections && view === "apps" && settingsInitialSection === "skills" ? onBackToChat() : onOpenSettings("skills"))}
+          onOpenChannels={() => (!managingConnections && view === "apps" && settingsInitialSection === "channels" ? onBackToChat() : onOpenSettings("channels"))}
+          onOpenAutomations={() => (!managingConnections && view === "automations" ? onBackToChat() : onOpenAutomations())}
+          onOpenSettings={() => (!managingConnections && view === "settings" ? onBackToChat() : onOpenSettings())}
+          onOpenUpdates={() => onOpenSettings("about")}
+          onOverviewIntent={onOverviewIntent}
+          onSettingsIntent={onSettingsIntent}
+          onToggleTheme={toggle}
+          onThreadActionsHostChange={setTopBarThreadActionsHost}
+          onGoalHostChange={setTopBarGoalHost}
+        />
 
-          {showMainSidebar ? (
-            <Sheet
-              open={mobileSidebarOpen}
-              onOpenChange={(open) => setMobileSidebarOpen(open)}
-            >
-              <SheetContent
-                side="left"
-                showCloseButton={false}
-                aria-describedby={undefined}
-                className="p-0 lg:hidden"
-                style={{ width: MOBILE_SIDEBAR_WIDTH, maxWidth: MOBILE_SIDEBAR_WIDTH }}
-              >
-                <SheetTitle className="sr-only">{t("sidebar.navigation")}</SheetTitle>
-                <Sidebar
-                  {...sidebarProps}
-                  onCollapse={closeMobileSidebar}
-                  containActionMenus
-                />
-              </SheetContent>
-            </Sheet>
-          ) : null}
+        {localActive ? <GatewayOfflineBanner client={client} /> : null}
 
-          {sessionSearchOpen ? (
+        <div className="relative flex min-h-0 flex-1 w-full overflow-hidden">
+          {sessionSearchOpen || sessionSearchPresent ? (
             <Suspense fallback={null}>
               <SessionSearchDialog
-                open
+                getToken={getToken}
+                open={sessionSearchOpen}
+                onPresenceChange={setSessionSearchPresent}
                 onOpenChange={setSessionSearchOpen}
                 sessions={topicSessions}
-                activeKey={activeKey}
+                activeKey={chatVisible ? activeKey : null}
                 loading={loading}
                 titleOverrides={sidebarState.title_overrides}
+                projectNameOverrides={sidebarState.project_name_overrides}
+                archivedKeys={archivedKeys}
+                runningChatIds={runningChatIdList}
+                updatedChatIds={updatedChatIdList}
+                recoveryChatIds={recoveryChatIdList}
+                automationCountsByKey={automationCountsByKey ?? undefined}
+                defaultWorkspacePath={workspaces?.default_scope.project_path ?? null}
+                messageCache={threadMessageCache}
                 onSelect={onSelectSearchResult}
               />
             </Suspense>
           ) : null}
-        <main
-          className={cn(
-            "relative flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-background",
-          )}
-        >
-            <div
-              className={cn(
-                "absolute inset-0 flex flex-col",
-                view !== "chat" && "hidden",
-              )}
-            >
-              <ThreadVisibilityContext.Provider value={view === "chat"}>
-                <Suspense fallback={<SurfaceLoadingFallback label={t("chat.loading")} />}>
-                  <PaneWorkbench
-                    panes={renderedWorkbenchPanes}
-                    activePaneKey={renderedActivePaneKey}
-                    layout={renderedWorkbenchLayout}
-                    splitRatios={renderedWorkbenchSplitRatios}
-                    chrome={paneChromeEnabled}
-                    showLayoutControl={activeTabVisible}
-                    addPaneDisabled={creatingPane || activePaneLimitReached}
-                    addPaneDisabledLabel={activePaneLimitReached
-                      ? t("workbench.paneLimit", {
-                          count: MAX_WORKBENCH_PANES,
-                        })
-                      : undefined}
-                    onActivatePane={onActivateWorkbenchPane}
-                    onAddPane={onAddPane}
-                    onLayoutChange={(layout) => {
-                      if (!activeTabKey) return;
-                      updateWorkbenchState((current) => (
-                        setWorkbenchLayout(current, activeTabKey, layout)
-                      ));
-                    }}
-                    onPaneOrderChange={(paneKeys) => {
-                      if (!activeTabKey) return;
-                      updateWorkbenchState((current) => (
-                        setWorkbenchPaneLayoutOrder(current, activeTabKey, paneKeys)
-                      ));
-                    }}
-                    onSplitRatiosChange={(splitRatios) => {
-                      if (!activeTabKey) return;
-                      updateWorkbenchState((current) => (
-                        setWorkbenchSplitRatios(current, activeTabKey, splitRatios)
-                      ));
-                    }}
-                    renderPane={(pane, context) => {
-                      if (!paneChromeEnabled) {
+
+          <main ref={managementMain}
+            data-theme-surface
+            data-workspace-stage=""
+            aria-hidden={managingConnections && remoteConnections?.embeddedManagement || undefined}
+            {...(managingConnections && remoteConnections?.embeddedManagement ? { inert: "" } : {})}
+            className="relative flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-background"
+          >
+            <div className={cn("absolute inset-0 flex flex-col", managingConnections && "hidden")}
+              aria-hidden={managingConnections || undefined} {...(managingConnections ? { inert: "" } : {})}>
+              {pendingLanding && (loading || sessionsError === null) && localActive && !managingConnections ? (
+                <StartupShell embedded surface="overview" />
+              ) : null}
+              {(renderWorkspaceSurface || chatVisited) && <div
+                className={cn(
+                  "absolute inset-0 flex flex-col",
+                  view !== "chat" && view !== "overview" && "hidden",
+                )}
+              >
+                <ThreadVisibilityContext.Provider key={blankRestoreRevision} value={workspaceSurfaceVisible}>
+                  <Suspense fallback={<StartupShell embedded surface={view === "overview" ? "overview" : "chat"} existingChat={Boolean(chatActiveKey)} />}>
+                    {chatVisible && renderedWorkbenchPanes.some(pane => pane.key === creatingPaneKey || pane.key === `websocket:${forkingChatId}`) && (
+                      <ThreadToastViewport>
+                        <PersistentToast
+                          tone="info"
+                          icon={<LoadingRing className="size-3.5 shrink-0" />}
+                          message={t(creatingPane ? "workbench.addPane" : "message.forkFromHere")}
+                        />
+                      </ThreadToastViewport>
+                    )}
+                    <PaneWorkbench
+                      panes={renderedWorkbenchPanes}
+                      activePaneKey={renderedActivePaneKey}
+                      layout={renderedWorkbenchLayout}
+                      splitRatios={renderedWorkbenchSplitRatios}
+                      chrome={paneChromeEnabled}
+                      hideHeaderHost
+                      showLayoutControl={activeTabVisible}
+                      addPaneDisabled={creatingPane || activePaneLimitReached}
+                      addPaneDisabledLabel={activePaneLimitReached
+                        ? t("workbench.paneLimit", {
+                            count: MAX_WORKBENCH_PANES,
+                          })
+                        : undefined}
+                      attachableTopics={paneChromeEnabled
+                        ? sessionIntelligence.open
+                            .filter(({ session }) => session.kind !== "channel" && !activeTabState?.paneKeys.includes(session.key) && session.key !== activeKey)
+                            .map((item) => ({
+                              key: item.session.key,
+                              title: item.title,
+                              projectName: item.project.name,
+                              handle: item.session.handle,
+                            }))
+                        : undefined}
+                      onActivatePane={onActivateWorkbenchPane}
+                      onAddPane={onAddPane}
+                      onAttachPane={onAttachExistingPane}
+                      onDetachPane={onDetachActiveWorkbenchPane}
+                      onLayoutChange={(layout) => {
+                        if (!activeTabKey) return;
+                        updateWorkbenchState((current) => (
+                          setWorkbenchLayout(current, activeTabKey, layout)
+                        ));
+                      }}
+                      onPaneOrderChange={(paneKeys) => {
+                        if (!activeTabKey) return;
+                        updateWorkbenchState((current) => (
+                          setWorkbenchPaneLayoutOrder(current, activeTabKey, paneKeys)
+                        ));
+                      }}
+                      onSplitRatiosChange={(splitRatios) => {
+                        if (!activeTabKey) return;
+                        updateWorkbenchState((current) => (
+                          setWorkbenchSplitRatios(current, activeTabKey, splitRatios)
+                        ));
+                      }}
+                      renderPane={(pane, context) => {
+                        if (!paneChromeEnabled) {
+                          return (
+                            <ThreadShell
+                              session={activeSession}
+                              searchTarget={workspaceSurfaceVisible && searchDestination && searchDestination.key === activeSession?.key ? searchDestination.target : undefined}
+                              openingHistoryKey={view === "overview" ? null : openingHistoryKey}
+                              onNavigationFocus={workspaceSurfaceVisible && composerFocusTarget === chatActiveKey ? consumeComposerFocus : undefined}
+                              sessions={topicSessions}
+                              titleOverrides={sidebarState.title_overrides}
+                              title={headerTitle}
+                              temporary={temporaryChatRequested}
+                              temporaryReadOnly={Boolean(activeTemporarySession && disconnectedTemporaryKeys.has(activeTemporarySession.key))}
+                              temporaryChatIds={temporaryChatIds}
+                              messageCache={threadMessageCache}
+                              filePreviewStore={filePreviewStore}
+                              draftStore={draftStore}
+                              temporaryChatEnabled={temporaryChatEnabled}
+                              onTemporaryChatEnabledChange={
+                                !chatActiveKey ? onTemporaryChatEnabledChange : undefined
+                              }
+                              onToggleSidebar={() => onOpenOverview()}
+                              onCreateChat={
+                                temporaryChatEnabled ? onCreateTemporaryChat : onCreateChat
+                              }
+                              pendingFirstMessage={pendingAutomationMessage}
+                              onPendingFirstMessageConsumed={onPendingAutomationMessageConsumed}
+                              onForkChat={temporaryChatActive || forkingChatId ? undefined : onForkChat}
+                              onTurnEnd={onTurnEnd}
+                              theme={theme}
+                              onToggleTheme={toggle}
+                              hideSidebarToggle
+                              hideThemeButton
+                              hideHeaderTitle
+                              hideHeader={false}
+                              actionsPortalTarget={topBarThreadActionsHost}
+                              goalPortalTarget={topBarGoalHost}
+                              headerActive={workspaceSurfaceVisible}
+                              composerActive={workspaceSurfaceVisible}
+                              workspaceScope={activeWorkspaceScope}
+                              workspaceDefaultScope={workspaces?.default_scope ?? null}
+                              workspaceControls={workspaces?.controls ?? null}
+                              workspaceScopeDisabled={activeChatRunning}
+                              pendingWorkspaceScope={activeChatId ? scopeEdits[activeChatId]?.pending : undefined}
+                              workspaceError={(activeChatId && scopeEdits[activeChatId]?.error) || workspaceError}
+                              onWorkspaceScopeChange={applyWorkspaceScope}
+                              settingsSnapshot={settingsSnapshot}
+                              settingsLoading={settingsLoading}
+                              onOpenModelSettings={onOpenModelSettings}
+                              onInspectImagePreset={onInspectImagePreset}
+                              onOpenSandboxSettings={onOpenSandboxSettings}
+                              onOpenSubagentChat={temporaryChatActive ? undefined : onOpenSubagentChat}
+                              onSelectSession={onSelectChat}
+                              skills={skills}
+                              heroScrollToTopSignal={overviewRequest.id}
+                              heroBelowComposer={workspaceSurfaceVisible && !chatActiveKey && showHeroOverview ? (
+                                <div
+                                  className={sessionsEmptyOnError ? "hidden" : "h-full w-full"}
+                                  aria-hidden={sessionsEmptyOnError || undefined}
+                                  {...(sessionsEmptyOnError ? { inert: "" } : {})}
+                                >
+                                  <Suspense fallback={<StartupShell embedded surface="overview" />}>
+                                    <MissionControlView
+                                      request={overviewRequest}
+                                      refreshAutomationCounts={refreshAutomationCounts}
+                                      intelligence={sessionIntelligence}
+                                      temporarySessions={sidebarStateLoading ? [] : temporarySessionList}
+                                      loading={sidebarStateLoading}
+                                      activeKey={chatActiveKey}
+                                      scope={overviewScope}
+                                      onScopeChange={handleOverviewScopeChange}
+                                      onSelectSession={onSelectChat}
+                                      onCloseTemporaryChat={onCloseTemporaryChat}
+                                      onSelectWorkbenchGroup={onSelectSidebarTab}
+                                      onNewChat={onNewChat}
+                                      onNewChatInProject={onNewChatInProject}
+                                      onTogglePin={onTogglePin}
+                                      onArchiveMany={onArchiveMany}
+                                      onRequestDeleteMany={(items) => { void onRequestDeleteMany(items); }}
+                                      onRequestRename={onRequestRename}
+                                      onRequestRenameProject={onRequestRenameProject}
+                                      onRequestRenameTab={onRequestRenameTab}
+                                      onCreateTab={mobileWorkbench ? undefined : (paneKey) => { void onCreateWorkbenchTab(paneKey); }}
+                                      onCreateGroup={mobileWorkbench ? undefined : onCreateWorkbenchGroup}
+                                      onAttachPanesToTab={mobileWorkbench ? undefined : onAttachPanesToTab}
+                                      onDetachPaneFromTab={mobileWorkbench ? undefined : onDetachPaneFromTab}
+                                      onDissolveTab={mobileWorkbench ? undefined : onDissolveWorkbenchTab}
+                                    />
+                                  </Suspense>
+                                </div>
+                              ) : undefined}
+                            />
+                          );
+                        }
+
+                        const paneSession = workbenchPaneSessions.find(
+                          (session) => session.key === pane.key,
+                        );
+                        if (!paneSession) return null;
+                        const paneScope = workspaceOverrides[paneSession.chatId]
+                          ?? paneSession.workspaceScope
+                          ?? workspaces?.default_scope
+                          ?? null;
+                        const paneRunning = runningChatIds.has(paneSession.chatId);
                         return (
                           <ThreadShell
-                            session={activeSession}
-                            sessions={sessions}
-                            title={headerTitle}
-                            temporary={temporaryChatRequested}
+                            session={paneSession}
+                            searchTarget={chatVisible && context.active && searchDestination?.key === paneSession.key ? searchDestination.target : undefined}
+                            openingHistoryKey={pane.key === openingHistoryKey ? openingHistoryKey : null}
+                            sessions={topicSessions}
+                            titleOverrides={sidebarState.title_overrides}
+                            title={pane.title}
                             temporaryChatIds={temporaryChatIds}
-                            temporaryChatEnabled={temporaryChatEnabled}
-                            onTemporaryChatEnabledChange={
-                              !activeKey ? onTemporaryChatEnabledChange : undefined
-                            }
-                            onToggleSidebar={toggleSidebar}
-                            onNewChat={onNewChat}
-                            onCreateChat={
-                              temporaryChatEnabled ? onCreateTemporaryChat : onCreateChat
-                            }
+                            messageCache={threadMessageCache}
+                            filePreviewStore={filePreviewStore}
+                            draftStore={draftStore}
+                            onToggleSidebar={() => onOpenOverview()}
+                            onCreateChat={onCreateChat}
                             pendingFirstMessage={pendingAutomationMessage}
                             onPendingFirstMessageConsumed={onPendingAutomationMessageConsumed}
-                            onForkChat={temporaryChatActive ? undefined : onForkChat}
-                            onTurnEnd={onTurnEnd}
+                            onForkChat={forkingChatId ? undefined : onForkChat}
+                            onTurnEnd={context.active ? onTurnEnd : () => void refresh()}
                             theme={theme}
                             onToggleTheme={toggle}
-                            hideSidebarToggleForHostChrome
-                            hideHeader={false}
-                            workspaceScope={activeWorkspaceScope}
+                            hideSidebarToggle
+                            hideThemeButton
+                            hideHeaderTitle
+                            headerActions={context.headerActions}
+                            headerPortalTarget={context.headerPortalTarget}
+                            actionsPortalTarget={topBarThreadActionsHost}
+                            goalPortalTarget={topBarGoalHost}
+                            headerActive={chatVisible && context.active}
+                            composerPortalTarget={context.composerPortalTarget}
+                            composerTargetControl={context.composerTargetControl}
+                            navigationFrame={context.navigationFrame}
+                            composerActive={chatVisible && context.active}
+                            onNavigationFocus={chatVisible && context.active && composerFocusTarget === pane.key ? consumeComposerFocus : undefined}
+                            multiplePanes={context.multiplePanes}
+                            composerInputAriaLabel={t("workbench.composerAria", {
+                              title: pane.title,
+                            })}
+                            emptyComposerVariant="thread"
+                            workspaceScope={paneScope}
                             workspaceDefaultScope={workspaces?.default_scope ?? null}
                             workspaceControls={workspaces?.controls ?? null}
-                            workspaceScopeDisabled={activeChatRunning}
-                            workspaceError={workspaceError}
-                            onWorkspaceScopeChange={applyWorkspaceScope}
+                            workspaceScopeDisabled={paneRunning}
+                            pendingWorkspaceScope={scopeEdits[paneSession.chatId]?.pending}
+                            workspaceError={scopeEdits[paneSession.chatId]?.error ?? (context.active ? workspaceError : null)}
+                            onWorkspaceScopeChange={(scope) => {
+                              if (paneRunning) return;
+                              setWorkspaceError(null);
+                              requestWorkspaceScope(paneSession.chatId, normalizeWorkspaceScope(scope));
+                            }}
                             settingsSnapshot={settingsSnapshot}
+                            settingsLoading={settingsLoading}
                             onOpenModelSettings={onOpenModelSettings}
+                            onInspectImagePreset={onInspectImagePreset}
+                            onOpenSandboxSettings={onOpenSandboxSettings}
+                            onOpenSubagentChat={onOpenSubagentChat}
+                            onSelectSession={onSelectChat}
                             skills={skills}
                           />
                         );
-                      }
-
-                      const paneSession = workbenchPaneSessions.find(
-                        (session) => session.key === pane.key,
-                      );
-                      if (!paneSession) return null;
-                      const paneScope = workspaceOverrides[paneSession.chatId]
-                        ?? paneSession.workspaceScope
-                        ?? workspaces?.default_scope
-                        ?? null;
-                      const paneRunning = runningChatIds.has(paneSession.chatId);
-                      return (
-                        <ThreadShell
-                          session={paneSession}
-                          sessions={sessions}
-                          title={pane.title}
-                          onToggleSidebar={toggleSidebar}
-                          onNewChat={onNewChat}
-                          onCreateChat={onCreateChat}
-                          pendingFirstMessage={pendingAutomationMessage}
-                          onPendingFirstMessageConsumed={onPendingAutomationMessageConsumed}
-                          onForkChat={onForkChat}
-                          onTurnEnd={context.active ? onTurnEnd : () => void refresh()}
-                          theme={theme}
-                          onToggleTheme={toggle}
-                          hideSidebarToggle={!context.active}
-                          hideSidebarToggleForHostChrome={context.active}
-                          hideThemeButton={!context.active}
-                          hideHeaderTitle
-                          inlineHandle={!mobileWorkbench && workbenchPaneSessions.length > 1}
-                          headerActions={context.headerActions}
-                          headerPortalTarget={context.headerPortalTarget}
-                          headerActive={context.active}
-                          composerPortalTarget={context.composerPortalTarget}
-                          composerActive={context.active}
-                          composerInputAriaLabel={t("workbench.composerAria", {
-                            title: pane.title,
-                          })}
-                          emptyComposerVariant="thread"
-                          workspaceScope={paneScope}
-                          workspaceDefaultScope={workspaces?.default_scope ?? null}
-                          workspaceControls={workspaces?.controls ?? null}
-                          workspaceScopeDisabled={paneRunning}
-                          workspaceError={context.active ? workspaceError : null}
-                          onWorkspaceScopeChange={(scope) => {
-                            if (paneRunning) return;
-                            const next = normalizeWorkspaceScope(scope);
-                            setWorkspaceError(null);
-                            setWorkspaceOverrides((current) => ({
-                              ...current,
-                              [paneSession.chatId]: next,
-                            }));
-                            client.setWorkspaceScope(paneSession.chatId, next);
-                          }}
-                          settingsSnapshot={settingsSnapshot}
-                          onOpenModelSettings={onOpenModelSettings}
-                          skills={skills}
-                        />
-                      );
-                    }}
-                  />
-                </Suspense>
-              </ThreadVisibilityContext.Provider>
-            </div>
-            {view !== "chat" && (
-              <div className="absolute inset-0 flex flex-col">
-                <Suspense fallback={<SurfaceLoadingFallback />}>
-                  <SettingsView
-                    registerExitGuard={registerSettingsExitGuard}
-                    theme={theme}
-                    initialSection={settingsInitialSection}
-                    initialSettings={settingsSnapshot}
-                    showSidebar={view === "settings"}
-                    mainNavigationExpanded={showMainSidebar && hostSidebarOpen}
-                    onToggleTheme={toggle}
-                    onBackToChat={onBackToChat}
-                    onModelNameChange={onModelNameChange}
-                    onSettingsChange={setSettingsSnapshot}
-                    skills={skills}
-                    onStartAutomationChat={onStartAutomationChat}
-                    titleOverrides={sidebarState.title_overrides}
-                    onSectionChange={onSettingsSectionChange}
-                    onLogout={onLogout}
-                    onRestart={onRestart}
-                    onNativeEngineRestart={onNativeEngineRestart}
-                    isRestarting={isRestarting}
+                      }}
+                    />
+                  </Suspense>
+                </ThreadVisibilityContext.Provider>
+              </div>}
+              {view !== "chat" && view !== "overview" && (
+                <div className="absolute inset-0 flex flex-col">
+                  {view === "remote" ? <LazyRemoteConnectionsPage
                     hostChromeInset={showHostChrome}
-                  />
-                </Suspense>
-              </div>
-            )}
+                    onBackToChat={onBackToChat}
+                  /> : <Suspense fallback={<StartupShell embedded />}>
+                    <SettingsView
+                      registerExitGuard={registerSettingsExitGuard}
+                      themePreference={themePreference}
+                      initialSection={settingsInitialSection}
+                      focusTarget={settingsFocus}
+                      initialSettings={settingsSnapshot}
+                      showSidebar={view === "settings"}
+                      mainNavigationExpanded={false}
+                      onChangeTheme={setTheme}
+                      onBackToChat={onBackToChat}
+                      onModelNameChange={onModelNameChange}
+                      onSettingsChange={setSettingsSnapshot}
+                      skills={skills}
+                      skillsLoading={skillsLoading}
+                      skillsError={skillsError}
+                      onStartAutomationChat={onStartAutomationChat}
+                      titleOverrides={sidebarState.title_overrides}
+                      sessions={topicSessions}
+                      onSectionChange={onSettingsSectionChange}
+                      onLogout={isManagedDesktopWindow() ? undefined : onLogout}
+                      onRestart={onRestart}
+                      onNativeEngineRestart={onNativeEngineRestart}
+                      isRestarting={isRestarting}
+                      hostChromeInset={false}
+                      hideHostSwitcher
+                      hideBackButton
+                    />
+                  </Suspense>}
+                </div>
+              )}
+            </div>
+            {managingConnections && !remoteConnections?.embeddedManagement && <div className="absolute inset-0 flex flex-col">
+              <LazyRemoteConnectionsPage
+                hostChromeInset={showHostChrome}
+                onBackToChat={() => remoteConnections?.closeManagement()}
+              />
+            </div>}
           </main>
         </div>
 
-        {pendingDelete ? (
-          <Suspense fallback={null}>
-            <DeleteConfirm
-              open
-              title={pendingDelete.items[0]?.label ?? ""}
-              count={pendingDelete.items.length}
-              automations={pendingDelete.automations}
-              onCancel={() => setPendingDelete(null)}
-              onConfirm={onConfirmDelete}
-            />
-          </Suspense>
-        ) : null}
-        {pendingRename ? (
-          <Suspense fallback={null}>
-            <RenameChatDialog
-              open
-              title={pendingRename.label}
-              onCancel={() => setPendingRename(null)}
-              onConfirm={onConfirmRename}
-            />
-          </Suspense>
-        ) : null}
-        {pendingTabRename ? (
-          <Suspense fallback={null}>
-            <RenameChatDialog
-              open
-              title={pendingTabRename.label}
-              dialogTitle={t("workbench.renameGroupTitle")}
-              description={t("workbench.renameGroupDescription")}
-              placeholder={t("workbench.renameGroupPlaceholder")}
-              onCancel={() => setPendingTabRename(null)}
-              onConfirm={onConfirmTabRename}
-            />
-          </Suspense>
-        ) : null}
-        {pendingProjectRename ? (
-          <Suspense fallback={null}>
-            <RenameChatDialog
-              open
-              title={pendingProjectRename.label}
-              dialogTitle={t("chat.renameProjectTitle")}
-              description={t("chat.renameProjectDescription")}
-              placeholder={t("chat.renameProjectPlaceholder")}
-              onCancel={() => setPendingProjectRename(null)}
-              onConfirm={onConfirmProjectRename}
-            />
-          </Suspense>
-        ) : null}
-        {restartToast ? (
-          <div className="fixed left-1/2 top-[calc(0.75rem+env(safe-area-inset-top))] z-50 flex w-[min(32rem,calc(100vw-1rem))] -translate-x-1/2 flex-col items-center gap-2">
-            <div
-              role="status"
-              className={cn(
-                floatingSurfaceElevationClassName,
-                "max-w-full rounded-full px-4 py-2 text-sm font-medium",
-              )}
-            >
-              {restartToast}
-            </div>
-          </div>
-        ) : null}
-        <PairingCodePopup
-          requests={visiblePairingRequests}
-          total={visiblePairingRequests.length}
-          busyCode={pairingBusyCode}
-          error={pairingError}
-          onApprove={(code) => void onPairingAction("approve", code)}
-          onDismiss={onDismissPairingRequest}
-        />
+        {tabRenameDialog}
+        {projectRenameDialog}
       </div>
+      </ChannelPairingProvider>
     </ThemeProvider>
   );
 }

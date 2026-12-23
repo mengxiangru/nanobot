@@ -1,13 +1,14 @@
-"""Stable contracts shared by channel runtimes and management surfaces."""
-
 from __future__ import annotations
 
 import json
 from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal, TypeGuard, cast
+
+from nanobot.config.network import NetworkConfig
 
 if TYPE_CHECKING:
     from nanobot.channels.plugin import ChannelPlugin
@@ -18,13 +19,10 @@ RouteFieldType = str | tuple[str, set[str]]
 
 @dataclass(frozen=True, slots=True)
 class ChannelValidationContext:
-    """Host policy passed to package-owned setup validators."""
-
     allow_local_service_access: bool = False
+    network: NetworkConfig = dataclass_field(default_factory=NetworkConfig)
 
 
-# Keep callback contracts precise for static consumers. The public adapters below
-# still validate third-party implementations at runtime.
 SetupValidator = Callable[[dict[str, Any], ChannelValidationContext], dict[str, Any]]
 DefaultConfigFactory = Callable[[], dict[str, Any]]
 InstanceSpecsFactory = Callable[..., Iterable["ChannelInstanceSpec"]]
@@ -41,6 +39,8 @@ __all__ = [
     "ChannelSetupSpec",
     "ChannelValidationContext",
     "SetupRequirement",
+    "assign_channel_field",
+    "channel_config_snapshot",
     "channel_feature_instances",
     "channel_default_config",
     "channel_field_value",
@@ -53,7 +53,6 @@ __all__ = [
     "channel_update_instance_config",
     "channel_value_present",
     "refresh_channel_feature_metadata",
-    "stringify_channel_value",
 ]
 
 
@@ -62,14 +61,6 @@ _MISSING = object()
 
 @dataclass(frozen=True)
 class ChannelActivation:
-    """Normalized enablement state used before a channel runtime is imported.
-
-    Channel configuration may be a Pydantic model or persisted JSON, and a
-    channel may expose independently enabled instances. Instance envelopes are
-    opt-in so a channel can keep using an ``instances``
-    field as ordinary channel-owned configuration.
-    """
-
     enabled: bool | None = None
     instances: tuple["ChannelActivation", ...] | None = None
 
@@ -102,7 +93,6 @@ class ChannelActivation:
         )
 
     def resolve(self, *, default: bool = False) -> bool:
-        """Return whether the section contains at least one enabled runtime."""
         inherited = default if self.enabled is None else self.enabled
         if self.instances is None:
             return inherited
@@ -111,13 +101,12 @@ class ChannelActivation:
 
 @dataclass(frozen=True)
 class ChannelFieldSpec:
-    """One channel field exposed through the settings contract."""
-
     kind: FieldKind = "string"
     choices: frozenset[str] = frozenset()
     default: Any = None
     writable: bool = True
     snapshot: bool = True
+    inheritable: bool = False
 
     @property
     def route_type(self) -> RouteFieldType:
@@ -128,18 +117,14 @@ class ChannelFieldSpec:
 
 @dataclass(frozen=True)
 class SetupRequirement:
-    """A requirement satisfied by any one complete field group."""
-
     alternatives: tuple[tuple[str, ...], ...]
 
     @classmethod
     def field(cls, name: str) -> "SetupRequirement":
-        """Require one field."""
         return cls(((name,),))
 
     @classmethod
     def one_of(cls, *alternatives: tuple[str, ...]) -> "SetupRequirement":
-        """Require one complete alternative field group."""
         return cls(alternatives)
 
     def is_satisfied(self, values: Any) -> bool:
@@ -157,8 +142,6 @@ class SetupRequirement:
 
 @dataclass(frozen=True)
 class ChannelSetupSpec:
-    """Writable setup fields, requirements, and optional validation."""
-
     fields: dict[str, ChannelFieldSpec]
     required: tuple[SetupRequirement, ...] = ()
     official_url: str | None = None
@@ -195,7 +178,6 @@ class ChannelSetupSpec:
         )
 
     def to_public_dict(self, channel_name: str) -> dict[str, Any]:
-        """Serialize the writable setup contract for generic WebUI consumers."""
         simple_required = set(self.simple_required_fields)
         fields: list[dict[str, Any]] = []
         for name, field in self.fields.items():
@@ -210,6 +192,8 @@ class ChannelSetupSpec:
             }
             if field.default is not None:
                 public_field["default_value"] = stringify_channel_value(field.default)
+            if field.inheritable:
+                public_field["inheritable"] = True
             fields.append(public_field)
         payload: dict[str, Any] = {
             "fields": fields,
@@ -232,21 +216,12 @@ class ChannelSetupSpec:
 
 @dataclass(frozen=True)
 class ChannelInstanceSpec:
-    """One independently managed runtime instance."""
-
     instance_id: str
     config: Any
 
 
 @dataclass(frozen=True)
 class ChannelManagementSpec:
-    """Dependency-free adapter for persisted channel state.
-
-    Runtime classes own network and message lifecycle only. A multi-instance
-    channel supplies these callbacks from a module that can be imported without
-    its optional platform SDK.
-    """
-
     multi_instance: bool = False
     default_config: DefaultConfigFactory | None = None
     instance_specs: InstanceSpecsFactory | None = None
@@ -283,6 +258,8 @@ def channel_default_config(plugin: ChannelPlugin) -> dict[str, Any]:
     defaults: dict[str, Any] = {"enabled": plugin.default_enabled}
     if plugin.setup is not None:
         for name, field in plugin.setup.fields.items():
+            if field.inheritable:
+                continue
             value: Any = field.default
             if value is None:
                 fallback_defaults: dict[str, Any] = {
@@ -293,7 +270,7 @@ def channel_default_config(plugin: ChannelPlugin) -> dict[str, Any]:
                 }
                 value = fallback_defaults.get(field.kind, _MISSING)
             if value is not _MISSING:
-                _assign_channel_field(defaults, name, deepcopy(value))
+                assign_channel_field(defaults, name, deepcopy(value))
 
     factory = plugin.management.default_config
     if factory is None:
@@ -305,7 +282,7 @@ def channel_default_config(plugin: ChannelPlugin) -> dict[str, Any]:
     return cast(dict[str, Any], merge_missing_defaults(values, defaults))
 
 
-def _assign_channel_field(values: dict[str, Any], field: str, value: Any) -> None:
+def assign_channel_field(values: dict[str, Any], field: str, value: Any) -> None:
     target = values
     parts = field.split(".")
     for part in parts[:-1]:
@@ -340,7 +317,6 @@ def channel_instance_specs(
     *,
     enabled_only: bool = True,
 ) -> list[ChannelInstanceSpec]:
-    """Expand persisted config through the dependency-free management adapter."""
     factory = plugin.management.instance_specs
     if factory is None:
         activation = ChannelActivation.from_config(section)
@@ -394,7 +370,6 @@ def _all_channel_instance_specs(
 def resolve_channel_action_target(
     requested_instance_id: str | None,
 ) -> str:
-    """Resolve a feature action to an explicit or default instance."""
     return (requested_instance_id or "").strip() or "default"
 
 
@@ -404,7 +379,6 @@ def channel_instance_config(
     *,
     instance_id: str = "default",
 ) -> dict[str, Any]:
-    """Return editable config for one instance."""
     selected = next(
         (
             spec
@@ -455,7 +429,6 @@ def channel_set_config_enabled(
     *,
     instance_id: str = "default",
 ) -> dict[str, Any]:
-    """Toggle one instance while preserving channel-owned config shape."""
     from nanobot.config.loader import merge_missing_defaults
 
     values = channel_instance_config(plugin, section, instance_id=instance_id)
@@ -590,6 +563,35 @@ def stringify_channel_value(value: Any) -> str:
     return str(value)
 
 
+def channel_config_snapshot(
+    config: Any,
+    channel_name: str,
+    setup_spec: ChannelSetupSpec | None,
+    *,
+    for_instance: bool = False,
+) -> tuple[dict[str, str], list[str]]:
+    if not for_instance:
+        config = _config_mapping(config)
+    if config is None or setup_spec is None:
+        return {}, []
+    config_values: dict[str, str] = {}
+    configured_fields: list[str] = []
+    fields = (
+        (name for name, field in setup_spec.fields.items() if field.writable)
+        if for_instance else setup_spec.snapshot_fields
+    )
+    for field_name in fields:
+        value = channel_field_value(config, field_name)
+        if not channel_value_present(value):
+            continue
+        key = f"channels.{channel_name}.{field_name}"
+        configured_fields.append(key)
+        secret = setup_spec.fields[field_name].kind == "secret" if for_instance else field_name in setup_spec.secrets
+        if not secret:
+            config_values[key] = stringify_channel_value(value)
+    return config_values, configured_fields
+
+
 def _channel_feature_instance(
     channel_name: str,
     instance: ChannelInstanceSpec,
@@ -601,20 +603,7 @@ def _channel_feature_instance(
     name = str(channel_field_value(config, "name") or instance.instance_id).strip()
     display_name = str(channel_field_value(config, "displayName") or name).strip()
     avatar_url = str(channel_field_value(config, "avatarUrl") or "").strip()
-    config_values: dict[str, str] = {}
-    configured_fields: list[str] = []
-    setup_fields = setup_spec.fields.items() if setup_spec else ()
-    for field_name, field_spec in setup_fields:
-        if not field_spec.writable:
-            continue
-        value = channel_field_value(config, field_name)
-        if not channel_value_present(value):
-            continue
-        key = f"channels.{channel_name}.{field_name}"
-        configured_fields.append(key)
-        if field_spec.kind != "secret":
-            config_values[key] = stringify_channel_value(value)
-
+    config_values, configured_fields = channel_config_snapshot(config, channel_name, setup_spec, for_instance=True)
     return {
         "id": instance.instance_id,
         "name": name,

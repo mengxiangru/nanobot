@@ -1,11 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 
+import { channelFieldInputType } from "@/channel-plugins/catalog";
 import {
   channelIsRunning,
   channelSetup,
   channelStatusLabel,
-  channelToggleChecked,
 } from "@/components/settings/channels/ChannelIdentity";
+import { loadLocaleResources } from "@/i18n";
 import type { NanobotFeatureInfo } from "@/lib/types";
 
 function feature(overrides: Partial<NanobotFeatureInfo>): NanobotFeatureInfo {
@@ -24,6 +25,38 @@ function feature(overrides: Partial<NanobotFeatureInfo>): NanobotFeatureInfo {
 }
 
 describe("channelSetup", () => {
+  beforeAll(async () => {
+    await loadLocaleResources("zh-CN");
+  });
+
+  it("offers a localized inherited option without changing ordinary booleans", () => {
+    const setup = channelSetup(feature({ setup: { fields: [
+      {
+        key: "channels.plugin-chat.showCompactionNotices",
+        field: "showCompactionNotices",
+        kind: "bool",
+        choices: [],
+        required: false,
+        inheritable: true,
+      },
+      {
+        key: "channels.plugin-chat.sendProgress",
+        field: "sendProgress",
+        kind: "bool",
+        choices: [],
+        required: false,
+      },
+    ] } }), "zh-CN");
+    expect(setup.fields?.[0]?.options).toEqual([
+      { value: "", label: "默认" },
+      { value: "true", label: "开启" },
+      { value: "false", label: "关闭" },
+    ]);
+    expect(setup.fields?.[0]?.control).toBeUndefined();
+    expect(setup.fields?.[1]?.options?.map((option) => option.value)).toEqual(["true", "false"]);
+    expect(setup.fields?.[1]?.control).toBe("switch");
+  });
+
   it("builds editable fields for a plugin-owned backend contract", () => {
     const setup = channelSetup(feature({
       setup: {
@@ -106,7 +139,7 @@ describe("channelSetup", () => {
     expect(setup.fields).toEqual([
       expect.objectContaining({
         key: "channels.discord.groupPolicy",
-        label: "Group behavior",
+        label: "Group rules",
         defaultValue: "open",
         options: [{ value: "open", label: "All messages" }],
       }),
@@ -124,7 +157,7 @@ describe("channelSetup", () => {
     expect(setup.officialLabel).toBe("打开钉钉开发者后台");
     expect(setup.fields).toContainEqual(expect.objectContaining({
       key: "channels.dingtalk.allowFrom",
-      label: "允许的用户",
+      label: "允许用户",
     }));
   });
 
@@ -140,6 +173,33 @@ describe("channelSetup", () => {
       sending: "Sending mail",
     });
   });
+
+  it("avoids false email/url input types on list and mailbox fields and preserves custom boolean radios", () => {
+    expect(channelFieldInputType("postActionMoveMailbox", "string")).toBeUndefined();
+    expect(channelFieldInputType("trustedServiceUrlHosts", "list")).toBeUndefined();
+    expect(channelFieldInputType("fromAddress", "string")).toBe("email");
+    expect(channelFieldInputType("baseUrl", "string")).toBe("url");
+    expect(channelFieldInputType("streamingInterval", "float")).toBe("number");
+
+    const emailSetup = channelSetup(feature({
+      name: "email",
+      display_name: "Email",
+      webui: "webui/index.ts",
+      setup: {
+        fields: [
+          { key: "channels.email.consentGranted", field: "consentGranted", kind: "bool", choices: [], required: true },
+          { key: "channels.email.verifyDkim", field: "verifyDkim", kind: "bool", choices: [], required: false },
+        ],
+      },
+    }));
+    expect(emailSetup.fields?.[0]?.control).toBeUndefined();
+    expect(emailSetup.fields?.[1]?.control).toBe("switch");
+
+    const zhPlugin = channelSetup(feature({
+      setup: { fields: [], official_url: "https://plugin.example/setup" },
+    }), "zh-CN");
+    expect(zhPlugin.officialLabel).toBe("打开官方配置");
+  });
 });
 
 describe("channel runtime state", () => {
@@ -150,10 +210,8 @@ describe("channel runtime state", () => {
     const unknown = feature({ enabled: true });
 
     expect(channelIsRunning(running)).toBe(true);
-    expect(channelToggleChecked(running)).toBe(true);
     expect(channelStatusLabel(running, tx)).toBe("On");
     expect(channelIsRunning(unknown)).toBe(false);
-    expect(channelToggleChecked(unknown)).toBe(false);
     expect(channelStatusLabel(unknown, tx)).toBe("Not running");
   });
 });

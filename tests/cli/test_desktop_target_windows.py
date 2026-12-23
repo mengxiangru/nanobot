@@ -1,5 +1,3 @@
-"""Win32 boundary tests; native pipe integration additionally runs on Windows."""
-
 import ctypes
 import os
 import threading
@@ -39,7 +37,6 @@ def test_windows_pipe_authenticates_before_io(monkeypatch, kernel):
     kernel.WriteFile.assert_not_called()
     kernel.ReadFile.assert_not_called()
     kernel.CloseHandle.assert_called_once_with(11)
-    # No impersonation/delegation; only allow identifying the connecting user.
     assert kernel.CreateFileW.call_args.args[5] == 0x40110000
     assert kernel.CreateFileW.call_args.args[0] == r"\\.\pipe\local-test"
 
@@ -48,11 +45,10 @@ def test_windows_pipe_authenticates_before_io(monkeypatch, kernel):
 def test_windows_pending_io_is_drained_before_buffers_are_freed(monkeypatch, kernel, failure):
     lifecycle = []
     kernel.WriteFile.return_value = False
-    kernel.WaitForSingleObject.return_value = 258  # WAIT_TIMEOUT
+    kernel.WaitForSingleObject.return_value = 258
     if failure == "interrupt":
         kernel.WaitForSingleObject.side_effect = KeyboardInterrupt
     elif failure == "deadline":
-        # Whole request budget: wait-pipe, pre-transfer, then pending wait.
         monkeypatch.setattr(
             desktop_target, "_remaining_seconds",
             MagicMock(side_effect=[1.0, 0.5, DesktopTargetError("timed out")]),
@@ -102,7 +98,7 @@ def test_windows_owner_sid_is_checked_and_handles_released(monkeypatch, same_use
         return True
 
     def token_info(_token, kind, buffer, _length, required):
-        assert kind == 4  # TOKEN_OWNER matches .NET CurrentUserOnly, including elevation.
+        assert kind == 4
         _set_pointer(required, 64, wintypes.DWORD)
         if buffer is None:
             return False
@@ -126,13 +122,12 @@ def test_windows_owner_sid_is_checked_and_handles_released(monkeypatch, same_use
 
 @pytest.mark.skipif(os.name != "nt", reason="Requires native Windows named pipes")
 def test_native_windows_pipe_roundtrip():
-    # _winapi is bundled with CPython on Windows; no test/runtime dependency.
     winapi = pytest.importorskip("_winapi")
     address = f"nanobot-desktop-v1-{uuid.uuid4()}"
     handle = winapi.CreateNamedPipe(
         rf"\\.\pipe\{address}",
         winapi.PIPE_ACCESS_DUPLEX | winapi.FILE_FLAG_OVERLAPPED,
-        0,  # PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT
+        0,
         1, 8192, 8192, 1000, 0,
     )
     connected = winapi.ConnectNamedPipe(handle, overlapped=True)

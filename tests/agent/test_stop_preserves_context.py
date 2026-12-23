@@ -1,29 +1,19 @@
-"""Tests for /stop preserving partial context from interrupted turns.
-
-When /stop cancels an active task, the runtime checkpoint (tool results,
-assistant messages accumulated so far) should be materialized into session
-history rather than silently discarded.
-
-See: https://github.com/HKUDS/nanobot/issues/2966
-"""
-
 from __future__ import annotations
 
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from agent.session_helpers import run_session
+from agent.session_helpers import make_agent_loop, mock_session_manager, run_session
 from nanobot.agent.loop import AgentLoop
 from nanobot.bus.queue import MessageBus
 from nanobot.session.recovery import RUNTIME_CHECKPOINT_KEY
 
 
 def _make_provider():
-    """Create an LLM provider mock with required attributes."""
     from types import SimpleNamespace
     provider = MagicMock()
     provider.get_default_model.return_value = "test-model"
@@ -33,23 +23,16 @@ def _make_provider():
 
 
 def _make_loop(tmp_path: Path) -> AgentLoop:
-    """Create a real AgentLoop with mocked provider — avoids patching __init__."""
     bus = MessageBus()
     provider = _make_provider()
-    with patch("nanobot.agent.loop.ContextBuilder"), \
-         patch("nanobot.agent.loop.SessionManager"), \
-         patch("nanobot.agent.loop.SubagentManager") as mock_subagent_manager:
-        mock_subagent_manager.return_value.cancel_by_session = AsyncMock(return_value=0)
-        return AgentLoop(bus=bus, provider=provider, workspace=tmp_path)
+    return make_agent_loop(
+        bus=bus, provider=provider, workspace=tmp_path,
+        context_builder=MagicMock(workspace=tmp_path), session_manager=mock_session_manager(),
+    )
 
 
 @pytest.mark.asyncio
 async def test_dispatch_cancellation_restores_checkpoint():
-    """Regression for #2966: /stop interrupting a session worker must materialize the
-    in-flight runtime checkpoint into session.messages before the cancellation
-    unwinds, so the next turn can see the partial work.
-
-    """
     from nanobot.bus.events import InboundMessage
     from nanobot.bus.queue import MessageBus
 
@@ -59,11 +42,10 @@ async def test_dispatch_cancellation_restores_checkpoint():
     workspace = MagicMock()
     workspace.__truediv__ = MagicMock(return_value=MagicMock())
 
-    with patch("nanobot.agent.loop.ContextBuilder"), \
-         patch("nanobot.agent.loop.SessionManager"), \
-         patch("nanobot.agent.loop.SubagentManager") as mock_subagent_manager:
-        mock_subagent_manager.return_value.cancel_by_session = AsyncMock(return_value=0)
-        loop = AgentLoop(bus=bus, provider=provider, workspace=workspace)
+    loop = make_agent_loop(
+        bus=bus, provider=provider, workspace=workspace,
+        context_builder=MagicMock(workspace=workspace), session_manager=mock_session_manager(),
+    )
 
     checkpoint_key = RUNTIME_CHECKPOINT_KEY
     session = SimpleNamespace(
@@ -93,6 +75,8 @@ async def test_dispatch_cancellation_restores_checkpoint():
     )
 
     loop.sessions.get_or_create = MagicMock(return_value=session)
+    loop.sessions.state.read = AsyncMock(return_value=session)
+    loop.sessions.state.read_replay = AsyncMock(return_value=session)
     loop.sessions.save = MagicMock()
 
     async def _cancel(*_args, **_kwargs):
@@ -112,13 +96,12 @@ async def test_dispatch_cancellation_restores_checkpoint():
     )
     assert checkpoint_key not in session.metadata, \
         "Checkpoint metadata should be cleared after restore"
-    assert loop.sessions.save.called, \
+    assert loop.sessions.state.finish_turn.await_count == 1, \
         "Session should be persisted so the restored state survives process restart"
 
 
 @pytest.mark.asyncio
 async def test_dispatch_cancellation_keeps_checkpoint_for_gateway_shutdown(tmp_path: Path) -> None:
-    """Gateway shutdown preserves the checkpoint; an explicit stop restores it."""
     loop = _make_loop(tmp_path)
     loop.preserve_inflight_turns_on_shutdown()
     checkpoint_key = RUNTIME_CHECKPOINT_KEY

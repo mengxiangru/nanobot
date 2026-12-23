@@ -7,6 +7,8 @@ import {
   type ReactNode,
 } from "react";
 
+import { useLocalPreferences } from "@/hooks/useLocalPreferences";
+import { useStreamingBuffer } from "@/hooks/useStreamingBuffer";
 import { cn } from "@/lib/utils";
 
 interface MarkdownTextProps {
@@ -15,6 +17,7 @@ interface MarkdownTextProps {
   streaming?: boolean;
   preserveStreamingLayout?: boolean;
   onOpenFilePreview?: (path: string) => void;
+  documentPath?: string;
 }
 
 const loadMarkdownRenderer = () => import("@/components/MarkdownTextRenderer");
@@ -25,20 +28,29 @@ const MemoizedMarkdownRenderer = memo(function MemoizedMarkdownRenderer({
   className,
   highlightCode,
   streaming,
+  preserveStreamingLayout,
+  streamingBlur,
   onOpenFilePreview,
+  documentPath,
 }: {
   source: string;
   className?: string;
   highlightCode: boolean;
   streaming: boolean;
+  preserveStreamingLayout: boolean;
+  streamingBlur?: boolean;
   onOpenFilePreview?: (path: string) => void;
+  documentPath?: string;
 }) {
   return (
     <LazyMarkdownRenderer
       className={className}
       highlightCode={highlightCode}
       streaming={streaming}
+      preserveStreamingLayout={preserveStreamingLayout}
+      streamingBlur={streamingBlur}
       onOpenFilePreview={onOpenFilePreview}
+      documentPath={documentPath}
     >
       {source}
     </LazyMarkdownRenderer>
@@ -70,18 +82,25 @@ export function preloadMarkdownText(): Promise<void> {
   return loadMarkdownRenderer().then(() => undefined);
 }
 
-/** Lazy boundary for the heavier GFM, math, and code renderer. */
 export function MarkdownText({
   children,
   className,
   streaming = false,
   preserveStreamingLayout = false,
   onOpenFilePreview,
+  documentPath,
 }: MarkdownTextProps) {
-  const renderedSource = children;
-  const renderPhase = streaming ? "streaming" : "complete";
-  const highlightCode = !streaming;
-  const renderWithStreamingLayout = streaming || preserveStreamingLayout;
+  const { streamingTextMode } = useLocalPreferences();
+
+  const buffer = useStreamingBuffer(children, streaming, {
+    unit: streamingTextMode,
+    enabled: true,
+  });
+
+  const renderedSource = buffer.text;
+  const effectiveStreaming = buffer.active;
+  const renderPhase = effectiveStreaming ? "streaming" : "complete";
+  const highlightCode = !effectiveStreaming;
 
   useEffect(() => {
     if (streaming) void preloadMarkdownText();
@@ -89,9 +108,10 @@ export function MarkdownText({
 
   const plainFallback = (
     <div
+      data-theme-ink
       className={cn(
-        "whitespace-pre-wrap break-words leading-relaxed text-foreground/92",
-        streaming && "streaming-text-fallback",
+        "whitespace-pre-wrap break-words text-reading text-foreground/92",
+        effectiveStreaming && "streaming-text-fallback",
         className,
       )}
     >
@@ -99,15 +119,31 @@ export function MarkdownText({
     </div>
   );
 
+  const suspenseFallback = effectiveStreaming ? (
+    <div
+      data-theme-ink
+      className={cn(
+        "whitespace-pre-wrap break-words text-reading text-foreground/92 opacity-0",
+        "streaming-text-fallback",
+        className,
+      )}
+    >
+      {renderedSource}
+    </div>
+  ) : plainFallback;
+
   return (
     <MarkdownRendererBoundary resetKey={renderPhase} fallback={plainFallback}>
-      <Suspense fallback={plainFallback}>
+      <Suspense fallback={suspenseFallback}>
         <MemoizedMarkdownRenderer
           source={renderedSource}
           className={className}
           highlightCode={highlightCode}
-          streaming={renderWithStreamingLayout}
+          streaming={effectiveStreaming}
+          preserveStreamingLayout={preserveStreamingLayout}
+          streamingBlur
           onOpenFilePreview={onOpenFilePreview}
+          documentPath={documentPath}
         />
       </Suspense>
     </MarkdownRendererBoundary>

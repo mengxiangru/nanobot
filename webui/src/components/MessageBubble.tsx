@@ -1,49 +1,59 @@
 import {
+  memo,
   useCallback,
+  useContext,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
-  type ComponentPropsWithoutRef,
   type ReactNode,
 } from "react";
+import { m } from "motion/react";
 import {
-  Check,
+  ChevronDown,
   ChevronRight,
   CircleAlert,
-  Clock3,
-  Copy,
-  ImageIcon,
+  EditIcon,
+  ForkArrow,
   Quote,
+  ScheduledAutomationIcon,
+  TriggerIcon,
   Wrench,
-} from "lucide-react";
+} from "@/icons";
 import { useTranslation } from "react-i18next";
 import { DisclosureContent } from "@/components/ui/disclosure";
+import { LoadingRing } from "@/components/ui/loading-ring";
+import { MOTION_EASE } from "@/components/ui/motion-presets";
+import { BlurMorph, MorphCopyIcon, ShakeBox, useMotionAllowed } from "@/components/ui/motion-primitives";
 
 import { AttachmentTile } from "@/components/AttachmentTile";
+import { CodeBlock } from "@/components/CodeBlock";
 import { SessionHandleLabel } from "@/components/SessionHandleLabel";
-import { ImageLightbox } from "@/components/ImageLightbox";
+import { FallbackResponseSources } from "@/components/ResponseSourceBadge";
+import { ImageGallery } from "@/components/ImageGallery";
+import { InlineImageProvider, useInlineImages } from "@/components/InlineImageContext";
+import { INLINE_REFERENCE_HIGHLIGHT_COLOR, InlineTokenHighlight } from "@/components/InlineTokenHighlight";
 import { MarkdownText } from "@/components/MarkdownText";
+import { PendingEdgeOverlay, usePendingEdgeState, type PendingEdgeState } from "@/components/PendingEdgeOverlay";
 import { SlashCommandText } from "@/components/SlashCommandText";
+import { DiffViewportContext } from "@/components/thread/activity/DiffViewportContext";
 import { ReasoningRow } from "@/components/thread/activity/ReasoningRow";
+import { StreamingLabelSheen } from "@/components/ui/streaming-label-sheen";
+import { ThreadDivider } from "@/components/thread/ThreadDivider";
 import { ContextCompactionNotice } from "@/components/thread/ContextCompactionNotice";
 import { UserMessageText } from "@/components/UserMessageText";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
+import { isAnswerClosed } from "@/lib/activity-timeline";
+import { linkMessageAttachments, type LinkedAttachment } from "@/lib/inline-attachments";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { HoverHint } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
-import { copyTextToClipboard } from "@/lib/clipboard";
-import {
-  fmtDateTime,
-  formatMessageEndTime,
-} from "@/lib/format";
+import { useCopyFeedback } from "@/hooks/useCopyFeedback";
+import { useOverlayEscapeFocus } from "@/hooks/useOverlayEscapeFocus";
+import { fmtDateTime, formatMessageEndTime, formatMessageHoverTime } from "@/lib/format-time";
 import { toMediaAttachment } from "@/lib/media";
 import { matchingSlashCommand } from "@/lib/slash-command";
-import { sessionHandleColor } from "@/lib/session-handle";
 import { parseQuotedUserMessage } from "@/lib/user-message-quote";
 import type {
   CliAppInfo,
@@ -51,134 +61,182 @@ import type {
   SlashCommand,
   UICliAppAttachment,
   UIMcpPresetAttachment,
-  UIImage,
   UIMediaAttachment,
   UIMessage,
   MessageDeliveryErrorKind,
-  MessageDeliveryStatus,
 } from "@/lib/types";
 
 interface MessageBubbleProps {
   message: UIMessage;
-  /** The containing agent turn has not received turn_end yet. */
-  isTurnStreaming?: boolean;
-  /** Give temporary-chat user turns the dashed private-mode treatment. */
   temporary?: boolean;
-  /** When false, hide this message's copy button. Default true. */
-  showCopyAction?: boolean;
   cliApps?: CliAppInfo[];
   mcpPresets?: McpPresetInfo[];
   slashCommands?: SlashCommand[];
   onOpenFilePreview?: (path: string) => void;
-  onForkFromHere?: () => void;
+  contextMenu?: ReactNode;
+  editor?: { input: ReactNode; actions: ReactNode };
 }
 
 function ForkArrowIcon({ className }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className={className}
-      aria-hidden
-    >
-      <path d="M16 3h5v5" />
-      <path d="M8 3H3v5" />
-      <path d="m21 3-7.536 7.536A5 5 0 0 0 12 14.07V21" />
-      <path d="m3 3 7.536 7.536A5 5 0 0 1 12 14.07V15" />
-    </svg>
-  );
+  return <ForkArrow className={className} />;
 }
 
-type MessageTimestampProps = Omit<
-  ComponentPropsWithoutRef<"time">,
-  "dateTime" | "title"
-> & {
-  timestamp: number;
-  tooltipLabel: string;
-};
-
-function MessageTimestamp({
-  timestamp,
-  tooltipLabel,
-  className,
-  children,
-  ...props
-}: MessageTimestampProps) {
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <time
-          {...props}
-          dateTime={new Date(timestamp).toISOString()}
-          tabIndex={0}
-          className={cn(
-            "cursor-help text-[11px] leading-none text-muted-foreground/70 tabular-nums",
-            "focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-            className,
-          )}
-        >
-          {children}
-        </time>
-      </TooltipTrigger>
-      <TooltipContent side="top" align="center">{tooltipLabel}</TooltipContent>
-    </Tooltip>
-  );
-}
-
-function MessageCopyButton({ content }: { content: string }) {
+function useMessageCopy(content: string) {
   const { t } = useTranslation();
-  const [copied, setCopied] = useState(false);
-  const copyResetRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (copyResetRef.current !== null) {
-        window.clearTimeout(copyResetRef.current);
-      }
-    };
-  }, []);
-
-  const onCopy = useCallback(() => {
-    void copyTextToClipboard(content).then((ok) => {
-      if (!ok) return;
-      setCopied(true);
-      if (copyResetRef.current !== null) {
-        window.clearTimeout(copyResetRef.current);
-      }
-      copyResetRef.current = window.setTimeout(() => {
-        setCopied(false);
-        copyResetRef.current = null;
-      }, 1_500);
-    });
-  }, [content]);
-
+  const { copied, copy: onCopy } = useCopyFeedback(content);
   const label = copied ? t("message.copiedReply") : t("message.copyReply");
+  return { copied, label, onCopy };
+}
+
+export function MessageCopyButton({ message, className }: { message: UIMessage; className?: string }) {
+  const content = message.content;
+  const { copied, label, onCopy } = useMessageCopy(content);
+  if (!content.trim()) return null;
+  return <HoverHint content={label} side="top" align="center"><button type="button" data-message-block-copy-action
+    onClick={onCopy} aria-label={label}
+    className={cn(
+      "icon-action relative inline-flex h-[var(--message-block-control-size)] w-[var(--message-block-action-width)] items-center justify-center rounded-control",
+      "text-muted-foreground transition-[color,transform] duration-150 hover:text-foreground motion-safe:active:scale-90",
+      "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transform-none",
+      className,
+    )}>
+    <MorphCopyIcon copied={copied} className="h-3.5 w-3.5" />
+  </button></HoverHint>;
+}
+
+interface MessageBlockMenuActionsProps {
+  message: UIMessage;
+  isTurnStreaming?: boolean;
+  onForkFromHere?: () => void;
+  onEdit?: () => void;
+  editDisabledReason?: string | null;
+  sheet?: boolean;
+}
+
+export function MessageBlockMenuActions({
+  message,
+  isTurnStreaming = false,
+  onForkFromHere,
+  onEdit,
+  editDisabledReason,
+  sheet = false,
+}: MessageBlockMenuActionsProps) {
+  const { t } = useTranslation();
+  const content = message.content;
+  const hasText = content.trim().length > 0;
+  const showFork = message.role === "assistant"
+    && !message.isStreaming
+    && !isTurnStreaming
+    && hasText
+    && onForkFromHere !== undefined;
+  const timestamp = message.role === "assistant"
+    && typeof message.completedAt === "number"
+    && Number.isFinite(message.completedAt)
+    ? message.completedAt
+    : message.createdAt;
+  const timestampLabel = typeof timestamp === "number" && Number.isFinite(timestamp)
+    ? (sheet ? formatMessageEndTime(timestamp) : formatMessageHoverTime(timestamp))
+    : "";
+  const automationKind = message.role === "assistant"
+    && (message.source?.kind === "cron" || message.source?.kind === "local_trigger" || message.source?.kind === "trigger")
+    ? message.source.kind
+    : null;
+  const automationSourceLabel = automationKind
+    ? message.source?.label?.trim() || t("message.automationSourceFallback")
+    : "";
+  const AutomationIcon = automationKind === "cron" ? ScheduledAutomationIcon : TriggerIcon;
+
+  const fallbackSources = (
+    <FallbackResponseSources
+      sources={message.role === "assistant" ? message.responseSources : undefined}
+      showLabel={sheet}
+      className={cn(sheet ? "min-h-[var(--message-block-control-size)] gap-1" : "shrink-0 flex-nowrap gap-0")}
+      badgeClassName={cn(
+        "h-[var(--message-block-control-size)] min-h-[var(--message-block-control-size)]",
+        sheet
+          ? "w-full"
+          : "w-[var(--message-block-action-width)]",
+      )}
+    />
+  );
+  const time = timestampLabel && (
+    <time data-message-timestamp data-message-hover-time={!sheet || undefined}
+      data-message-created-at={message.role === "user" || undefined}
+      data-assistant-completed-at={message.role === "assistant" && timestamp === message.completedAt || undefined}
+      dateTime={new Date(timestamp).toISOString()} tabIndex={sheet ? undefined : 0}
+      className={cn("tabular-nums", sheet ? "flex min-h-[var(--message-block-control-size)] items-center"
+        : "shrink-0 rounded-mark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring")}>
+      {timestampLabel}
+    </time>
+  );
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <button
-          type="button"
-          onClick={onCopy}
-          aria-label={label}
-          className={cn(
-            "touch-target inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full",
-            "transition-colors hover:bg-muted/55 hover:text-foreground",
-            "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-          )}
-        >
-          {copied ? (
-            <Check className="h-4 w-4" aria-hidden />
-          ) : (
-            <Copy className="h-4 w-4" aria-hidden />
-          )}
-        </button>
-      </TooltipTrigger>
-      <TooltipContent side="top" align="center">{label}</TooltipContent>
-    </Tooltip>
+    <div className={sheet ? "flex w-full flex-col gap-1" : "flex min-w-0 flex-col items-start"}>
+      <div className={sheet ? "flex flex-col items-stretch gap-1" : "flex max-w-full items-center"}>
+        {!sheet && hasText ? <MessageCopyButton message={message} className="shrink-0" /> : null}
+        {!sheet && !isTurnStreaming && fallbackSources}
+        {onEdit ? (
+          <HoverHint enabled={!sheet} content={editDisabledReason || t("message.editMessage")}>
+            <span
+              className={cn(sheet ? "w-full" : "inline-flex rounded-control",
+                !sheet && editDisabledReason && "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring")}
+              tabIndex={!sheet && editDisabledReason ? 0 : undefined}
+              aria-label={!sheet && editDisabledReason ? `${t("message.editMessage")}: ${editDisabledReason}` : undefined}
+            >
+              <button type="button" data-message-block-edit-action onClick={onEdit}
+                disabled={!!editDisabledReason} aria-label={t("message.editMessage")}
+                className={cn("icon-action relative inline-flex h-[var(--message-block-control-size)] w-[var(--message-block-action-width)] items-center justify-center rounded-control text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50",
+                  sheet && "w-full justify-start gap-2 px-2 text-sm hover:bg-muted/70 disabled:hover:bg-transparent")}>
+                <EditIcon className="h-3.5 w-3.5" aria-hidden />
+                {sheet ? t("message.editMessage") : null}
+              </button>
+              {sheet && editDisabledReason ? <span className="block px-2 pb-2 text-left text-xs text-muted-foreground">{editDisabledReason}</span> : null}
+            </span>
+          </HoverHint>
+        ) : null}
+        {showFork ? (
+          <HoverHint content={t("message.forkFromHere")}>
+            <button type="button" onClick={onForkFromHere}
+              aria-label={t("message.forkFromHere")}
+              className={cn("inline-flex h-[var(--message-block-control-size)] w-[var(--message-block-action-width)] items-center justify-center rounded-control text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                sheet && "w-full justify-start gap-2 px-2 text-sm")}>
+              <ForkArrowIcon className="h-3.5 w-3.5" />
+              {sheet ? t("message.forkFromHere") : null}
+            </button>
+          </HoverHint>
+        ) : null}
+      </div>
+      {sheet && fallbackSources}
+      {!isTurnStreaming && (time || automationKind) && (
+        <div data-message-block-metadata className={cn("text-muted-foreground", sheet
+          ? "mt-0.5 w-full border-t border-border/45 px-2 pt-1 text-xs leading-4"
+          : "flex max-w-full items-center gap-0.5 ps-[calc((var(--message-block-action-width)-0.875rem)/2)] text-ui-label leading-4")}>
+          {time && !sheet ? <HoverHint content={fmtDateTime(timestamp)}>{time}</HoverHint> : time}
+          {automationKind && (sheet
+            ? (
+              <span
+                data-automation-trigger
+                className="flex min-h-[var(--message-block-control-size)] items-center gap-2 break-words"
+              >
+                <AutomationIcon className="h-3.5 w-3.5 shrink-0" />
+                <span className="min-w-0 break-words">{automationSourceLabel}</span>
+              </span>
+            )
+            : (
+              <HoverHint content={automationSourceLabel}>
+                <span
+                  data-automation-trigger
+                  tabIndex={0}
+                  role="img"
+                  aria-label={automationSourceLabel}
+                  className="inline-flex h-3.5 w-3.5 shrink-0 -translate-y-[0.5px] items-center justify-center rounded-mark text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <AutomationIcon className="h-3 w-3" />
+                </span>
+              </HoverHint>
+            ))}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -210,56 +268,67 @@ function deliveryErrorCopy(
   }
 }
 
-function UserDeliveryStatus({
-  status,
+function UserDeliveryFailure({
   errorKind,
+  errorDetail,
 }: {
-  status: MessageDeliveryStatus | undefined;
   errorKind: MessageDeliveryErrorKind | undefined;
+  errorDetail?: string;
 }) {
   const { t } = useTranslation();
-  if (status !== "sending" && status !== "failed") return null;
-  if (status === "sending") {
-    return (
-      <span
-        role="status"
-        className="inline-flex items-center gap-1 text-[12px] leading-none text-muted-foreground"
-      >
-        <Clock3 className="h-3.5 w-3.5" aria-hidden />
-        {t("message.delivery.sending")}
-      </span>
-    );
+  const [open, setOpen] = useState(false);
+  const escapeFocus = useOverlayEscapeFocus();
+
+  if (errorDetail === "temporary_chat_command_rejected") {
+    return <span role="alert" className="text-[12px] text-destructive">{t("errors.turnRejected.temporaryCommand")}</span>;
   }
 
   const label = t("message.delivery.failed");
   const { title, body } = deliveryErrorCopy(errorKind, t);
+  const details = (
+    <>
+      <p className="font-medium text-popover-foreground">{title}</p>
+      <p className="mt-1 leading-relaxed text-muted-foreground">{body}</p>
+    </>
+  );
   return (
     <>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <button
-            type="button"
-            aria-label={`${label}: ${title}`}
-            className={cn(
-              "inline-flex items-center gap-1 rounded-sm text-[12px] leading-none",
-              "text-destructive/80 transition-colors hover:text-destructive",
-              "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-              "dark:text-red-400/80 dark:hover:text-red-400",
-            )}
-          >
-            <CircleAlert className="h-3.5 w-3.5" aria-hidden />
-            {label}
-          </button>
-        </TooltipTrigger>
-        <TooltipContent
+      <Popover open={open} onOpenChange={setOpen}>
+        <HoverHint
+          enabled={!open}
           side="top"
           align="end"
-          className="max-w-72 px-3 py-2.5 text-left"
+          contentClassName="max-w-72 px-3 py-2.5 text-left"
+          content={details}
         >
-          <p className="font-medium text-popover-foreground">{title}</p>
-          <p className="mt-1 leading-relaxed text-muted-foreground">{body}</p>
-        </TooltipContent>
-      </Tooltip>
+          <PopoverTrigger asChild>
+            <button
+              type="button"
+              {...escapeFocus.triggerProps}
+              aria-label={`${label}: ${title}`}
+              className={cn(
+                "touch-target inline-flex items-center gap-1 rounded-sm text-[12px] leading-none",
+                "text-destructive/80 transition-colors hover:text-destructive",
+                "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                "dark:text-red-400/80 dark:hover:text-red-400",
+              )}
+            >
+              <CircleAlert className="h-3.5 w-3.5" aria-hidden />
+              {label}
+            </button>
+          </PopoverTrigger>
+        </HoverHint>
+        <PopoverContent
+          side="top"
+          align="end"
+          aria-label={title}
+          {...escapeFocus.contentProps}
+          onOpenAutoFocus={(event) => event.preventDefault()}
+          className="max-w-72 rounded-control px-3 py-2.5 text-left text-xs"
+        >
+          {details}
+        </PopoverContent>
+      </Popover>
       <span role="alert" aria-live="assertive" className="sr-only">
         {title}. {body}
       </span>
@@ -267,76 +336,22 @@ function UserDeliveryStatus({
   );
 }
 
-function IncomingSessionMessage({
-  message,
-  showCopyAction,
-  onOpenFilePreview,
-}: {
-  message: UIMessage;
-  showCopyAction: boolean;
-  onOpenFilePreview?: (path: string) => void;
-}) {
-  const handle = message.sessionMessage!.session;
-  const color = sessionHandleColor(handle.id);
-  const createdAtLabel = formatMessageEndTime(message.createdAt);
-  const handleName = `@${handle.name}`;
+const EMPTY_CLI_APPS: CliAppInfo[] = [];
+const EMPTY_MCP_PRESETS: McpPresetInfo[] = [];
+const EMPTY_SLASH_COMMANDS: SlashCommand[] = [];
 
-  return (
-    <div
-      data-session-message
-      className="group w-full text-[15px]"
-      style={{ lineHeight: "var(--cjk-line-height)" }}
-    >
-      <div
-        className="min-w-0 rounded-es-[16px] border-s-2 bg-background pb-1 ps-2.5"
-        style={{ borderInlineStartColor: color }}
-      >
-        <div className="mb-1.5 flex items-center text-[12px] text-muted-foreground">
-          <SessionHandleLabel id={handle.id}>{handleName}</SessionHandleLabel>
-        </div>
-        <div data-assistant-selectable="true" className="min-w-0">
-          <MarkdownText
-            preserveStreamingLayout
-            onOpenFilePreview={onOpenFilePreview}
-          >
-            {message.content}
-          </MarkdownText>
-        </div>
-      </div>
-      {createdAtLabel || showCopyAction ? (
-        <TooltipProvider>
-          <div
-            className="message-actions mt-1 flex min-h-8 items-center gap-1.5 text-muted-foreground"
-          >
-            {showCopyAction ? <MessageCopyButton content={message.content} /> : null}
-            {createdAtLabel ? (
-              <MessageTimestamp
-                timestamp={message.createdAt}
-                tooltipLabel={fmtDateTime(message.createdAt)}
-              >
-                {createdAtLabel}
-              </MessageTimestamp>
-            ) : null}
-          </div>
-        </TooltipProvider>
-      ) : null}
-    </div>
-  );
-}
-
-/** Render user turns as compact bubbles and assistant turns as document-like prose. */
-export function MessageBubble({
+export const MessageBubble = memo(function MessageBubble({
   message,
-  isTurnStreaming = false,
   temporary = false,
-  showCopyAction = true,
-  cliApps = [],
-  mcpPresets = [],
-  slashCommands = [],
+  cliApps = EMPTY_CLI_APPS,
+  mcpPresets = EMPTY_MCP_PRESETS,
+  slashCommands = EMPTY_SLASH_COMMANDS,
   onOpenFilePreview,
-  onForkFromHere,
+  contextMenu,
+  editor,
 }: MessageBubbleProps) {
   const { t } = useTranslation();
+  const mediaId = useId();
   const mentionCliApps = useMemo(
     () => mergeCliMentionApps(cliApps, message.cliApps),
     [cliApps, message.cliApps],
@@ -345,6 +360,20 @@ export function MessageBubble({
     () => mergeMcpMentionPresets(mcpPresets, message.mcpPresets),
     [mcpPresets, message.mcpPresets],
   );
+  const motionAllowed = useMotionAllowed();
+  const [launchedLive] = useState(
+    () => message.role === "user" && message.deliveryStatus === "sending",
+  );
+  const { edgeState, completeSeal } = usePendingEdgeState(
+    message.id,
+    message.role === "user" ? message.processingStatus : undefined,
+    temporary || message.role !== "user",
+    message.role === "user" ? message.deliveryStatus : undefined,
+  );
+
+  if (message.kind === "turn_stopped") {
+    return <ThreadDivider role={message.announceStop ? "status" : undefined}>{t("thread.responseStopped")}</ThreadDivider>;
+  }
 
   if (message.kind === "compaction" && message.compaction) {
     return <ContextCompactionNotice compaction={message.compaction} />;
@@ -355,152 +384,184 @@ export function MessageBubble({
   }
 
   if (message.role === "user" && message.sessionMessage) {
+    const { session } = message.sessionMessage;
     return (
-      <IncomingSessionMessage
-        message={message}
-        showCopyAction={showCopyAction}
-        onOpenFilePreview={onOpenFilePreview}
-      />
+      <div data-session-message className="group relative mr-auto w-fit min-w-0 max-w-[min(85%,36rem)] text-reading">
+        <div className="mb-1.5 flex items-center px-4 text-[12px] text-muted-foreground">
+          <SessionHandleLabel id={session.id}>{`@${session.name}`}</SessionHandleLabel>
+        </div>
+        <UserTextBubble messageId={message.id} contentKey={message.content} contextMenu={contextMenu} bodyClassName="bg-secondary/70">
+          <div data-assistant-selectable="true" className="min-w-0">
+            <MarkdownText preserveStreamingLayout onOpenFilePreview={onOpenFilePreview}>{message.content}</MarkdownText>
+          </div>
+        </UserTextBubble>
+      </div>
     );
   }
 
   if (message.role === "user") {
-    const images = message.images ?? [];
-    const media = message.media ?? [];
-    const hasImages = images.length > 0;
-    const hasMedia = media.length > 0;
     const parsedMessage = parseQuotedUserMessage(message.content);
     const userContent = parsedMessage.content;
-    const hasText = userContent.trim().length > 0;
-    const showDeliveryStatus =
-      message.deliveryStatus === "sending" || message.deliveryStatus === "failed";
-    const createdAtLabel = formatMessageEndTime(message.createdAt);
-    const showCreatedAt = createdAtLabel.length > 0;
-    const createdAtTitle = showCreatedAt ? fmtDateTime(message.createdAt) : "";
-    const quotedContext = parsedMessage.quotedContext;
     const slashCommand = matchingSlashCommand(userContent, slashCommands);
-    const messageText = slashCommand ? (
+    const body = slashCommand ? userContent.slice(slashCommand.command.length) : userContent;
+    const { media, ranges } = linkMessageAttachments(body,
+      message.media?.length ? message.media : (message.images ?? []).map(image => ({ ...image, kind: "image" })), mediaId);
+    const showTextBubble = !!editor || userContent.trim().length > 0;
+    const isSending = message.deliveryStatus === "sending";
+    const isFailed = message.deliveryStatus === "failed";
+    const processingStatus = message.processingStatus;
+    const showProcessingStatus = !temporary && processingStatus === "pending";
+    const showDashedSurface = showProcessingStatus || (!temporary && isSending);
+    const mediaEdgeState: PendingEdgeState = edgeState;
+    const mediaSealEnd = completeSeal;
+    const userMedia = message.images?.length
+      ? <ImageGallery images={media} align="right" size="compact" edgeState={mediaEdgeState} onSealEnd={mediaSealEnd} />
+      : media.length ? <MessageMedia media={media} align="right" pending={isSending} edgeState={mediaEdgeState} onSealEnd={mediaSealEnd} /> : null;
+    const sendingIndicator = isSending ? (
+      <span
+        aria-hidden="true"
+        data-sending-indicator
+        className="user-message-sending-indicator pointer-events-none text-muted-foreground/65"
+      >
+        <LoadingRing className="size-3.5" strokeWidth="2.4" />
+      </span>
+    ) : null;
+    const quotedContext = parsedMessage.quotedContext;
+    const bangPrefix = /^(\s*)!/.exec(userContent);
+    const messageText = bangPrefix ? (
       <>
-        <SlashCommandText command={slashCommand.command} />
+        {bangPrefix[1]}
+        <InlineTokenHighlight testId="message-shell-prefix" className="font-normal" color={INLINE_REFERENCE_HIGHLIGHT_COLOR}>
+          <span className="opacity-90">!</span>
+        </InlineTokenHighlight>
+        {userContent.slice(bangPrefix[0].length)}
+      </>
+    ) : (
+      <>
+        {slashCommand && <SlashCommandText command={slashCommand.command} />}
         <UserMessageText
-          text={userContent.slice(slashCommand.command.length)}
+          text={body}
+          attachments={ranges}
           cliApps={mentionCliApps}
           mcpPresets={mentionMcpPresets}
           sessionMentions={message.sessionMentions}
         />
       </>
-    ) : (
-      <UserMessageText
-        text={userContent}
-        cliApps={mentionCliApps}
-        mcpPresets={mentionMcpPresets}
-        sessionMentions={message.sessionMentions}
-      />
     );
-    return (
-      <div className="group ml-auto flex max-w-[min(85%,36rem)] flex-col items-end gap-1.5">
-        {hasImages ? <UserImages images={images} align="right" /> : null}
-        {!hasImages && hasMedia ? (
-          <MessageMedia media={media} align="right" />
-        ) : null}
+    const userStackClassName = cn(
+      "group relative ml-auto flex w-fit max-w-[min(85%,36rem)] flex-col items-end gap-1.5",
+      launchedLive && motionAllowed && "origin-bottom-right",
+    );
+    const userStackChildren = (
+      <>
+        {!showTextBubble ? contextMenu : null}
+        {!showTextBubble ? sendingIndicator : null}
+        {userMedia}
         {quotedContext ? (
           <UserQuotedContext
             text={quotedContext}
             label={t("thread.composer.quotedContext")}
           />
         ) : null}
-        {hasText ? (
-          <p
-            data-temporary-message={temporary ? "true" : undefined}
-            className={cn(
-              "ml-auto w-fit max-w-full min-w-0 rounded-floating px-4 py-2",
-              "text-left text-[16px]/[1.75] whitespace-pre-wrap [overflow-wrap:anywhere]",
-              temporary
-                ? "border border-dashed border-muted-foreground/40 bg-transparent"
-                : "bg-secondary/70",
+        {showTextBubble ? (
+          <UserTextBubble
+            messageId={message.id}
+            textEditor={editor?.input}
+            contentKey={userContent}
+            temporary={temporary}
+            sendingIndicator={sendingIndicator}
+            bodyClassName={cn(
+              "ml-auto w-fit text-left text-reading whitespace-pre-wrap [overflow-wrap:anywhere]",
+              temporary ? "border border-dashed border-muted-foreground/40 bg-transparent" : "user-message-surface bg-secondary/70",
+              showDashedSurface && "user-message-surface-dashed",
             )}
+            edgeState={edgeState}
+            onSealEnd={completeSeal}
+            contextMenu={contextMenu}
           >
             {messageText}
-          </p>
+          </UserTextBubble>
         ) : null}
-        {showDeliveryStatus || showCreatedAt || (hasText && showCopyAction) ? (
-          <TooltipProvider>
-            <div className="flex min-h-8 items-center justify-end gap-1.5 text-muted-foreground">
-              {showCreatedAt ? (
-                <MessageTimestamp
-                  data-message-created-at
-                  timestamp={message.createdAt}
-                  tooltipLabel={createdAtTitle}
-                >
-                  {createdAtLabel}
-                </MessageTimestamp>
-              ) : null}
-              <UserDeliveryStatus
-                status={message.deliveryStatus}
-                errorKind={message.deliveryErrorKind}
-              />
-              {hasText && showCopyAction ? <MessageCopyButton content={message.content} /> : null}
-            </div>
-          </TooltipProvider>
+        {editor?.actions}
+        {isSending ? (
+          <span role="status" className="sr-only">
+            {t("message.delivery.sending")}
+          </span>
+        ) : !isFailed && showProcessingStatus ? (
+          <span role="status" className="sr-only">
+            {t("message.delivery.waiting")}
+          </span>
         ) : null}
+        {isFailed ? (
+          <ShakeBox trigger={isFailed} className="flex min-h-6 items-center justify-end gap-1.5 text-muted-foreground">
+            <UserDeliveryFailure
+              errorKind={message.deliveryErrorKind}
+              errorDetail={message.deliveryErrorDetail}
+            />
+          </ShakeBox>
+        ) : null}
+      </>
+    );
+    return launchedLive && motionAllowed ? (
+      <m.div
+        initial={{ y: 6, scale: 0.985 }}
+        animate={{ y: 0, scale: 1 }}
+        transition={{ duration: 0.14, ease: MOTION_EASE }}
+        className={userStackClassName}
+      >
+        {userStackChildren}
+      </m.div>
+    ) : (
+      <div className={userStackClassName}>
+        {userStackChildren}
       </div>
     );
   }
 
-  const assistantContent = message.compactReply === "empty"
-    ? t("thread.compaction.empty")
-    : message.compactReply === "failed"
-      ? t("thread.compaction.failed")
-      : message.content;
+  return (
+    <AssistantMessageBody
+      message={message}
+      contextMenu={contextMenu}
+      onOpenFilePreview={onOpenFilePreview}
+    />
+  );
+});
+
+function AssistantMessageBody({
+  message,
+  contextMenu,
+  onOpenFilePreview,
+}: {
+  message: UIMessage;
+  contextMenu?: ReactNode;
+  onOpenFilePreview?: (path: string) => void;
+}) {
+  const { t } = useTranslation();
+  const assistantContent = message.content;
   const empty = assistantContent.trim().length === 0;
   const media = message.media ?? [];
   const reasoning = message.role === "assistant" ? message.reasoning ?? "" : "";
   const reasoningStreaming = !!(message.role === "assistant" && message.reasoningStreaming);
   const hasReasoning = reasoning.length > 0 || reasoningStreaming;
-  const automationSourceKind = message.source?.kind;
-  const automationSourceName = message.source?.label?.trim();
-  const automationSourceLabel = (
-    automationSourceKind === "cron"
-    || automationSourceKind === "local_trigger"
-    || automationSourceKind === "trigger"
-  )
-    ? (automationSourceName || t("message.automationSourceFallback"))
-    : "";
-  const automationTriggeredLabel = t("message.automationTriggered");
+  const [announceCompleted, setAnnounceCompleted] = useState(false);
+  const sawStreamingRef = useRef(!!message.isStreaming);
+  useEffect(() => {
+    if (message.isStreaming) {
+      sawStreamingRef.current = true;
+      setAnnounceCompleted(false);
+    } else if (sawStreamingRef.current && !empty) {
+      sawStreamingRef.current = false;
+      setAnnounceCompleted(true);
+    }
+  }, [empty, message.isStreaming]);
 
-  const showAssistantActions =
-    message.role === "assistant" && !message.isStreaming && !isTurnStreaming && !empty;
-  const showCopyButton = showCopyAction && showAssistantActions;
-  const showForkButton = showAssistantActions && !!onForkFromHere;
-  const forkLabel = t("message.forkFromHere");
-  const completedAt = message.completedAt;
-  const completedAtLabel =
-    message.role === "assistant" && !message.isStreaming
-      ? formatMessageEndTime(completedAt)
-      : "";
-  const assistantTimestamp =
-    typeof completedAt === "number" && Number.isFinite(completedAt)
-      ? completedAt
-      : message.createdAt;
-  const assistantTimestampLabel =
-    message.role === "assistant" && !message.isStreaming
-      ? formatMessageEndTime(assistantTimestamp)
-      : "";
-  const showCompletedAt =
-    completedAtLabel.length > 0
-    && (!empty || hasReasoning || media.length > 0);
-  const showAssistantTimestamp =
-    assistantTimestampLabel.length > 0
-    && (!empty || hasReasoning || media.length > 0);
-  const assistantTimestampTitle = showAssistantTimestamp ? fmtDateTime(assistantTimestamp) : "";
-  const showAutomationTrigger = showAssistantTimestamp && automationSourceLabel.length > 0;
-  const showAssistantFooterRow =
-    showCopyButton || showForkButton || showAssistantTimestamp;
-  const showAssistantFooterSlot =
-    message.role === "assistant"
-    && (!empty || hasReasoning || media.length > 0);
   return (
-    <div className="w-full text-[15px]" style={{ lineHeight: "var(--cjk-line-height)" }}>
+    <div
+      data-assistant-message
+      aria-busy={message.isStreaming || undefined}
+      className="group/assistant relative w-full text-reading"
+    >
+      {contextMenu}
       {hasReasoning ? (
         <ReasoningBubble
           text={reasoning}
@@ -511,74 +572,274 @@ export function MessageBubble({
       {empty && message.isStreaming && !hasReasoning ? (
         <ThinkingState />
       ) : empty && message.isStreaming ? null : (
-        <>
-          <div data-assistant-selectable={message.isStreaming ? undefined : "true"}>
-            {/* A mode switch rebuilds Streamdown's subtree and moves the scroll anchor. */}
-            <MarkdownText
-              streaming={!!message.isStreaming}
-              preserveStreamingLayout
-              onOpenFilePreview={onOpenFilePreview}
-            >
-              {assistantContent}
-            </MarkdownText>
+        <InlineImageProvider>
+          <div data-assistant-selectable={isAnswerClosed(message) ? "true" : undefined}>
+            {message.renderAs === "text" ? (
+              <CodeBlock
+                language="text"
+                code={assistantContent}
+                highlight={false}
+                ansi={false}
+                streamingBlur={!!message.isStreaming}
+                streamingPaced={!!message.isStreaming}
+              />
+            ) : (
+              <MarkdownText
+                streaming={!!message.isStreaming}
+                preserveStreamingLayout
+                onOpenFilePreview={onOpenFilePreview}
+              >
+                {assistantContent}
+              </MarkdownText>
+            )}
           </div>
           {media.length > 0 ? <MessageMedia media={media} align="left" /> : null}
-        </>
+        </InlineImageProvider>
       )}
-      {showAssistantFooterSlot ? (
-        <TooltipProvider>
+      {announceCompleted ? (
+        <span role="status" aria-live="polite" className="sr-only">
+          {t("message.assistantAnswerReady")}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+const USER_MESSAGE_COLLAPSE_THRESHOLD_RATIO = 0.5;
+const USER_MESSAGE_COLLAPSED_HEIGHT_RATIO = 0.38;
+const MIN_USER_MESSAGE_COLLAPSE_THRESHOLD_PX = 200;
+const MIN_USER_MESSAGE_COLLAPSED_BUBBLE_PX = 160;
+const MIN_USER_MESSAGE_COLLAPSED_TEXT_PX = 96;
+const COLLAPSE_SCROLL_TOP_INSET_PX = 48;
+
+interface UserTextCollapseLayout {
+  fullTextHeight: number;
+  collapsedTextHeight: number;
+}
+
+interface UserTextBubbleProps {
+  messageId: string;
+  contentKey: string;
+  textEditor?: ReactNode;
+  bodyClassName: string;
+  temporary?: boolean;
+  sendingIndicator?: ReactNode;
+  edgeState?: PendingEdgeState;
+  onSealEnd?: () => void;
+  contextMenu?: ReactNode;
+  children: ReactNode;
+}
+
+function UserTextBubble({
+  messageId,
+  contentKey,
+  textEditor,
+  temporary,
+  sendingIndicator,
+  bodyClassName,
+  edgeState = "solid",
+  onSealEnd,
+  contextMenu,
+  children,
+}: UserTextBubbleProps) {
+  const { t } = useTranslation();
+  const viewport = useContext(DiffViewportContext);
+  const bubbleRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const contentId = useId();
+  const [layout, setLayout] = useState<UserTextCollapseLayout | null>(null);
+  const [expandedForId, setExpandedForId] = useState<string | null>(null);
+  const expanded = expandedForId === messageId;
+  const editing = textEditor != null;
+  const isCollapsible = !editing && layout !== null;
+  const isCollapsed = isCollapsible && !expanded;
+
+  useLayoutEffect(() => {
+    const bubble = bubbleRef.current;
+    if (!bubble || editing) return;
+    const scroller = viewport?.scroller.current ?? null;
+
+    let watchingViewport = false;
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => measure());
+
+    const syncViewportWatch = (mayCollapse: boolean) => {
+      if (mayCollapse === watchingViewport) return;
+      watchingViewport = mayCollapse;
+      if (mayCollapse) {
+        if (scroller) observer?.observe(scroller);
+        window.addEventListener("resize", measure);
+      } else {
+        if (scroller) observer?.unobserve(scroller);
+        window.removeEventListener("resize", measure);
+      }
+    };
+
+    const measure = () => {
+      const currentBubble = bubbleRef.current;
+      if (!currentBubble) return;
+      const scrollerHeight = scroller?.clientHeight ?? 0;
+      const referenceHeight = scrollerHeight > 0 ? scrollerHeight : window.innerHeight;
+      if (!Number.isFinite(referenceHeight) || referenceHeight <= 0) return;
+
+      const style = getComputedStyle(currentBubble);
+      const paddingTop = Number.parseFloat(style.paddingTop) || 0;
+      const paddingBottom = Number.parseFloat(style.paddingBottom) || 0;
+      const normalPaddingY = paddingTop * 2;
+      const content = contentRef.current;
+      const fullTextHeight = content
+        ? content.scrollHeight
+        : Math.max(0, currentBubble.scrollHeight - paddingTop - paddingBottom);
+      if (fullTextHeight <= 0) return;
+
+      const naturalBubbleHeight = fullTextHeight + normalPaddingY;
+      syncViewportWatch(naturalBubbleHeight > MIN_USER_MESSAGE_COLLAPSE_THRESHOLD_PX);
+      const collapseThreshold = Math.max(
+        MIN_USER_MESSAGE_COLLAPSE_THRESHOLD_PX,
+        Math.round(referenceHeight * USER_MESSAGE_COLLAPSE_THRESHOLD_RATIO),
+      );
+      if (naturalBubbleHeight <= collapseThreshold) {
+        setLayout(null);
+        return;
+      }
+      const targetBubbleHeight = Math.max(
+        MIN_USER_MESSAGE_COLLAPSED_BUBBLE_PX,
+        Math.round(referenceHeight * USER_MESSAGE_COLLAPSED_HEIGHT_RATIO),
+      );
+      const collapsedTextHeight = Math.min(
+        fullTextHeight,
+        Math.max(MIN_USER_MESSAGE_COLLAPSED_TEXT_PX, targetBubbleHeight - normalPaddingY),
+      );
+
+      setLayout((current) => (
+        current?.fullTextHeight === fullTextHeight
+        && current.collapsedTextHeight === collapsedTextHeight
+          ? current
+          : { fullTextHeight, collapsedTextHeight }
+      ));
+    };
+
+    measure();
+    observer?.observe(contentRef.current ?? bubble);
+    return () => {
+      observer?.disconnect();
+      if (watchingViewport) window.removeEventListener("resize", measure);
+    };
+  }, [contentKey, editing, isCollapsible, messageId, viewport]);
+
+  const toggleCollapsed = useCallback(() => {
+    if (expanded) {
+      const bubble = bubbleRef.current;
+      if (bubble) {
+        const scroller = viewport?.scroller.current ?? null;
+        if (scroller) {
+          const scrollerRect = scroller.getBoundingClientRect();
+          const bubbleRect = bubble.getBoundingClientRect();
+          if (bubbleRect.top < scrollerRect.top + COLLAPSE_SCROLL_TOP_INSET_PX) {
+            const targetTop = Math.max(
+              0,
+              scroller.scrollTop + (bubbleRect.top - scrollerRect.top) - COLLAPSE_SCROLL_TOP_INSET_PX,
+            );
+            scroller.scrollTo({ top: targetTop, behavior: "auto" });
+          }
+        } else if (bubble.getBoundingClientRect().top < 16) {
+          bubble.scrollIntoView({ block: "nearest" });
+        }
+      }
+      setExpandedForId(null);
+      return;
+    }
+    setExpandedForId(messageId);
+  }, [expanded, messageId, viewport]);
+
+  const clipHeight = layout
+    ? (isCollapsed ? layout.collapsedTextHeight : layout.fullTextHeight)
+    : undefined;
+
+  return (
+    <div
+      data-user-text-bubble
+      data-user-message-collapsible={isCollapsible ? "true" : undefined}
+      data-user-message-collapsed={isCollapsed ? "true" : undefined}
+      className="relative max-w-full min-w-0"
+    >
+      {contextMenu}
+      {sendingIndicator}
+      <div
+        data-user-message-body
+        data-editing={editing ? "true" : undefined}
+        ref={bubbleRef}
+        id={isCollapsible ? contentId : undefined}
+        data-theme-surface
+        data-temporary-message={temporary ? "true" : undefined}
+        data-pending-edge={edgeState !== "solid" ? edgeState : undefined}
+        className={cn(
+          "relative z-[2] max-w-full min-w-0 rounded-floating px-4 py-2",
+          bodyClassName,
+          isCollapsible && "user-message-collapsible",
+        )}
+      >
+        <PendingEdgeOverlay state={edgeState} onSealEnd={onSealEnd} />
+        {isCollapsible ? (
           <div
-            data-assistant-footer
-            data-state={showAssistantFooterRow ? "visible" : "reserved"}
-            aria-hidden={showAssistantFooterRow ? undefined : true}
+            data-user-message-clip
+            data-state={isCollapsed ? "closed" : "open"}
             className={cn(
-              "message-actions mt-2 flex min-h-8 flex-wrap items-center gap-x-2 gap-y-1 text-muted-foreground",
-              "transition-opacity duration-300 ease-out motion-reduce:transition-none",
-              showAssistantFooterRow
-                ? "opacity-100"
-                : "pointer-events-none opacity-0",
+              "block overflow-hidden",
+              isCollapsed && "user-message-collapsible-masked",
             )}
+            style={clipHeight !== undefined ? { height: clipHeight } : undefined}
           >
-            {showCopyButton ? (
-              <MessageCopyButton content={assistantContent} />
-            ) : null}
-            {showForkButton ? (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <button
-                    type="button"
-                    onClick={onForkFromHere}
-                    aria-label={forkLabel}
-                    className={cn(
-                      "touch-target inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full",
-                      "transition-colors hover:bg-muted/55 hover:text-foreground",
-                      "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                    )}
-                  >
-                    <ForkArrowIcon className="h-4 w-4" />
-                  </button>
-                </TooltipTrigger>
-                <TooltipContent side="top" align="center">{forkLabel}</TooltipContent>
-              </Tooltip>
-            ) : null}
-            {showAssistantTimestamp ? (
-              <MessageTimestamp
-                {...(showCompletedAt ? { "data-assistant-completed-at": true } : {})}
-                data-message-timestamp
-                timestamp={assistantTimestamp}
-                tooltipLabel={assistantTimestampTitle}
-              >
-                {assistantTimestampLabel}
-              </MessageTimestamp>
-            ) : null}
-            {showAutomationTrigger ? (
-              <AutomationTriggerMeta
-                label={automationTriggeredLabel}
-                sourceLabel={automationSourceLabel}
-              />
-            ) : null}
+            <div ref={contentRef}>{children}</div>
           </div>
-        </TooltipProvider>
+        ) : (
+          textEditor ?? children
+        )}
+      </div>
+      {isCollapsible ? (
+        <button
+          type="button"
+          data-thread-disclosure=""
+          data-user-message-toggle
+          data-temporary={temporary ? "true" : undefined}
+          aria-expanded={!isCollapsed}
+          aria-controls={contentId}
+          onClick={toggleCollapsed}
+          className={cn(
+            "user-message-toggle touch-target group/stack relative z-[1] flex w-full flex-col items-center",
+            "cursor-pointer select-none focus-visible:outline-none",
+          )}
+        >
+          <span
+            data-user-message-stack
+            data-state={isCollapsed ? "visible" : "hidden"}
+            data-temporary={temporary ? "true" : undefined}
+            aria-hidden="true"
+            className="user-message-stack flex w-full flex-col"
+          >
+            <span className="user-message-stack-sheet user-message-stack-sheet-first" />
+            <span className="user-message-stack-sheet user-message-stack-sheet-second" />
+          </span>
+          <span
+            data-user-message-pull-tab
+            className="user-message-pull-tab inline-flex items-center justify-center text-ui-label"
+          >
+            <span className="user-message-pull-label-wrap">
+              <span className="user-message-pull-label">
+                <BlurMorph contentKey={isCollapsed ? "expand" : "collapse"}>
+                  {isCollapsed ? t("message.expandUserMessage") : t("message.collapseUserMessage")}
+                </BlurMorph>
+              </span>
+            </span>
+            <ChevronDown
+              className={cn(
+                "user-message-toggle-chevron h-3 w-3 shrink-0 transition-transform duration-200 motion-reduce:transition-none",
+                !isCollapsed && "rotate-180",
+              )}
+              strokeWidth={2}
+              aria-hidden
+            />
+          </span>
+        </button>
       ) : null}
     </div>
   );
@@ -587,37 +848,19 @@ export function MessageBubble({
 function UserQuotedContext({ text, label }: { text: string; label: string }) {
   return (
     <blockquote
+      data-theme-surface
+      data-theme-ink
       className={cn(
-        "ml-auto flex w-fit max-w-full min-w-0 items-start gap-2 rounded-control",
+        "ml-auto flex w-fit max-w-full min-w-0 items-start gap-2 rounded-floating",
         "border border-border/60 bg-muted/35 px-3 py-2 text-left text-muted-foreground",
       )}
       aria-label={label}
     >
       <Quote className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
-      <p className="min-w-0 line-clamp-3 whitespace-pre-wrap text-[13px]/[1.45] [overflow-wrap:anywhere]">
+      <p className="min-w-0 line-clamp-3 whitespace-pre-wrap text-reading-small [overflow-wrap:anywhere]">
         {text}
       </p>
     </blockquote>
-  );
-}
-
-function AutomationTriggerMeta({ label, sourceLabel }: { label: string; sourceLabel: string }) {
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <span
-          data-automation-trigger
-          tabIndex={0}
-          className={cn(
-            "shrink-0 cursor-help text-[11px] leading-none text-muted-foreground/70 tabular-nums",
-            "focus-visible:rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-          )}
-        >
-          {label}
-        </span>
-      </TooltipTrigger>
-      <TooltipContent side="top" align="center">{sourceLabel}</TooltipContent>
-    </Tooltip>
   );
 }
 
@@ -687,214 +930,71 @@ function mergeCliMentionApps(
 function MessageMedia({
   media,
   align,
+  pending = false,
+  edgeState = "solid",
+  onSealEnd,
 }: {
-  media: UIMediaAttachment[];
+  media: LinkedAttachment[];
   align: "left" | "right";
+  pending?: boolean;
+  edgeState?: PendingEdgeState;
+  onSealEnd?: () => void;
 }) {
-  if (media.length === 0) return null;
-  const images: UIImage[] = [];
-  const nonImages: UIMediaAttachment[] = [];
+  const inlineImages = useInlineImages();
+  const seen = new Set<string>();
+  const groups: Record<UIMediaAttachment["kind"], LinkedAttachment[]> = { image: [], video: [], file: [] };
   for (const item of media) {
-    const normalized = toMediaAttachment(item);
-    if (normalized.kind === "image") {
-      images.push({ url: normalized.url, name: normalized.name });
-    } else {
-      nonImages.push(normalized);
+    const normalized = { ...toMediaAttachment(item), referenceId: item.referenceId };
+    if (normalized.kind === "image" && normalized.url) {
+      if (!item.referenceId && (inlineImages.has(normalized.url) || seen.has(normalized.url))) continue;
+      seen.add(normalized.url);
     }
+    groups[normalized.kind].push(normalized);
   }
+  const { image: images, video: videos, file: files } = groups;
+  const first = images[0] ?? videos[0] ?? files[0];
+  if (!first) return null;
+  const tile = (item: LinkedAttachment, i: number) => (
+    <AttachmentTile key={`${item.kind}-${i}`} attachment={item} pending={pending} edgeState={edgeState}
+      onSealEnd={item === first ? onSealEnd : undefined} className={item.kind === "video" ? "my-0" : undefined} />
+  );
 
   return (
     <div
       className={cn(
-        "mt-2 flex flex-wrap gap-2",
-        align === "right" ? "justify-end" : "justify-start",
+        "mt-2 flex min-w-0 max-w-full flex-col gap-2",
+        align === "right" ? "items-end" : "items-start",
       )}
     >
       {images.length > 0 ? (
-        <UserImages images={images} align={align} size={align === "left" ? "large" : "compact"} />
-      ) : null}
-      {nonImages.map((item, i) => (
-        <AttachmentTile key={`${item.url ?? item.name ?? item.kind}-${i}`} attachment={item} />
-      ))}
-    </div>
-  );
-}
-
-/**
- * Right-aligned preview row for images attached to a user turn.
- *
- * The URL is expected to be a self-contained ``data:`` URL (the Composer
- * hands the normalized base64 payload to the optimistic bubble so that the
- * preview survives React StrictMode double-mount — blob URLs would be
- * revoked by the Composer's cleanup before remount). Historical replays
- * have no URL (the backend strips data URLs before persisting), so we
- * render a labelled placeholder tile instead of a broken ``<img>``.
- */
-function UserImages({
-  images,
-  align = "right",
-  size = "compact",
-}: {
-  images: UIImage[];
-  align?: "left" | "right";
-  size?: "compact" | "large";
-}) {
-  const { t } = useTranslation();
-  // Only real-URL images can open in the lightbox; historical-replay
-  // placeholders (no URL) have nothing to zoom into.
-  const viewableImages: UIImage[] = [];
-  const originalToViewable = new Map<number, number>();
-  for (let i = 0; i < images.length; i += 1) {
-    const img = images[i];
-    if (typeof img.url !== "string" || img.url.length === 0) continue;
-    originalToViewable.set(i, viewableImages.length);
-    viewableImages.push(img);
-  }
-
-  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
-
-  return (
-    <>
-      <div
-        className={cn(
-          "flex flex-wrap items-end gap-2",
-          size === "large" && "gap-3",
-          align === "right" ? "ml-auto justify-end" : "mr-auto justify-start",
-        )}
-      >
-        {images.map((img, i) => (
-          <UserImageCell
-            key={`${img.url ?? "placeholder"}-${i}`}
-            image={img}
-            size={size}
-            placeholderLabel={t("message.imageAttachment")}
-            openLabel={t("lightbox.open")}
-            onOpen={
-              originalToViewable.has(i)
-                ? () => setLightboxIndex(originalToViewable.get(i)!)
-                : undefined
-            }
-          />
-        ))}
-      </div>
-      <ImageLightbox
-        images={viewableImages}
-        index={lightboxIndex}
-        onIndexChange={setLightboxIndex}
-        onOpenChange={(open) => {
-          if (!open) setLightboxIndex(null);
-        }}
-      />
-    </>
-  );
-}
-
-function UserImageCell({
-  image,
-  size,
-  placeholderLabel,
-  openLabel,
-  onOpen,
-}: {
-  image: UIImage;
-  size: "compact" | "large";
-  placeholderLabel: string;
-  openLabel: string;
-  onOpen?: () => void;
-}) {
-  const hasUrl = typeof image.url === "string" && image.url.length > 0;
-  const tileClasses = cn(
-    "relative overflow-hidden border border-border/60 bg-muted/40",
-    size === "large"
-      ? "w-[min(100%,34rem)] rounded-panel bg-transparent"
-      : "h-24 w-24 rounded-control",
-    "shadow-[0_6px_18px_-14px_rgba(0,0,0,0.45)]",
-  );
-
-  if (hasUrl && onOpen) {
-    return (
-      <button
-        type="button"
-        onClick={onOpen}
-        aria-label={image.name ? `${openLabel}: ${image.name}` : openLabel}
-        className={cn(
-          tileClasses,
-          "block cursor-zoom-in p-0",
-          "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50",
-        )}
-      >
-        <img
-          src={image.url}
-          alt={image.name ?? ""}
-          loading="lazy"
-          decoding="async"
-          draggable={false}
-          className={cn(
-            "block",
-            size === "large"
-              ? "h-auto max-h-[36rem] w-full rounded-[inherit] object-contain"
-              : "h-full w-full object-cover",
-          )}
+        <ImageGallery
+          images={images}
+          align={align}
+          size={align === "left" ? "large" : "compact"}
+          edgeState={edgeState}
+          onSealEnd={onSealEnd}
         />
-      </button>
-    );
-  }
-
-  return (
-    <div className={tileClasses} title={image.name ?? undefined}>
-      <div
-        className="flex h-full w-full flex-col items-center justify-center gap-1 px-2 text-[11px] text-muted-foreground"
-        aria-label={placeholderLabel}
-      >
-        <ImageIcon className="h-4 w-4 flex-none" aria-hidden />
-        <span className="line-clamp-2 text-center leading-tight">
-          {image.name ?? placeholderLabel}
-        </span>
-      </div>
+      ) : null}
+      {videos.map(tile)}
+      {files.length > 0 ? (
+        <div className={cn("flex w-full min-w-0 flex-wrap items-start gap-2", align === "right" && "justify-end")}>
+          {files.map(tile)}
+        </div>
+      ) : null}
     </div>
   );
 }
 
-/** Quiet pre-token state that occupies a stable line in the answer column. */
 function ThinkingState() {
   const { t } = useTranslation();
   return (
     <span
       aria-label={t("message.assistantTyping")}
-      className="inline-flex min-h-7 items-center py-1 text-[13px]"
+      className="inline-flex min-h-7 items-center py-1 text-[13px] motion-safe:animate-in fade-in-0 duration-200"
     >
       <StreamingLabelSheen active>
         {t("message.reasoningStreaming", { defaultValue: "Thinking…" })}
       </StreamingLabelSheen>
-    </span>
-  );
-}
-
-/** L→R sheen on the glyphs themselves; inactive labels stay solid muted text. */
-export function StreamingLabelSheen({
-  children,
-  active,
-  className,
-}: {
-  children: ReactNode;
-  active: boolean;
-  className?: string;
-}) {
-  const sheenText =
-    typeof children === "string" || typeof children === "number"
-      ? String(children)
-      : undefined;
-  return (
-    <span className={cn("block min-w-0 overflow-hidden py-px", className)}>
-      <span
-        data-sheen-text={active ? sheenText : undefined}
-        className={cn(
-          "block w-fit max-w-full truncate pr-0.5 font-medium leading-normal",
-          active ? "streaming-text-sheen after:pr-0.5" : "text-muted-foreground",
-        )}
-      >
-        {children}
-      </span>
     </span>
   );
 }
@@ -915,7 +1015,7 @@ function ReasoningBubble({
       text={text}
       streaming={streaming}
       className={cn(
-        "animate-in fade-in-0 slide-in-from-top-1 duration-200",
+        "motion-safe:animate-in fade-in-0 slide-in-from-top-1 duration-200",
         hasBodyBelow && "mb-2",
       )}
     />
@@ -926,11 +1026,6 @@ interface TraceGroupProps {
   message: UIMessage;
 }
 
-/**
- * Collapsible group of tool-call / progress breadcrumbs. Defaults to
- * collapsed because tool traces are supporting evidence, not the answer.
- * A single click expands the exact calls when the user wants details.
- */
 function TraceGroup({ message }: TraceGroupProps) {
   const { t } = useTranslation();
   const lines = message.traces ?? [message.content];
@@ -963,7 +1058,7 @@ function TraceGroup({ message }: TraceGroupProps) {
         <ChevronRight
           aria-hidden
           className={cn(
-            "ml-auto h-3.5 w-3.5 transition-transform duration-200 motion-reduce:transition-none",
+            "ml-auto h-3.5 w-3.5 transition-transform duration-150 motion-reduce:transition-none",
             open && "rotate-90",
           )}
         />

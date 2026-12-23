@@ -12,21 +12,19 @@ class _CleanCloseError(Exception):
 
 
 class _SdkLikeClient:
-    """Model the lark SDK's detached receive task and reconnect behavior."""
-
     def __init__(self) -> None:
         self._auto_reconnect = True
         self.connected = asyncio.Event()
         self.reconnected = asyncio.Event()
         self.receive_errors = 0
         self.reconnects = 0
-        self.disconnects = 0
         self._receiving = False
         self._receive_events: asyncio.Queue[Exception] = asyncio.Queue()
+        self._receive_task: asyncio.Task[None] | None = None
 
     async def _connect(self) -> None:
         self.connected.set()
-        asyncio.create_task(self._receive_message_loop())
+        self._receive_task = asyncio.create_task(self._receive_message_loop())
 
     async def _receive_message_loop(self) -> None:
         try:
@@ -46,7 +44,6 @@ class _SdkLikeClient:
                 self.reconnected.set()
 
     async def _disconnect(self) -> None:
-        self.disconnects += 1
         if self._receiving:
             await self._receive_events.put(_CleanCloseError("1000 OK"))
 

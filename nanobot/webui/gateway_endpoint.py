@@ -1,14 +1,14 @@
-"""HTTP and handshake composition for the WebUI gateway listener."""
-
 from __future__ import annotations
 
 import hmac
 from collections.abc import Callable
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
 from websockets.asyncio.server import ServerConnection
 from websockets.http11 import Request as WsRequest
 
+from nanobot.runtime_admission import RuntimeMaintenanceError
 from nanobot.webui.gateway_tokens import GatewayTokenStore
 from nanobot.webui.http_utils import (
     is_trusted_proxy_authenticated_request,
@@ -23,7 +23,6 @@ if TYPE_CHECKING:
 
 
 def is_websocket_upgrade(request: WsRequest) -> bool:
-    """Return whether a request contains a complete WebSocket upgrade handshake."""
     upgrade = request.headers.get("Upgrade") or request.headers.get("upgrade")
     connection = request.headers.get("Connection") or request.headers.get("connection")
     return bool(
@@ -35,8 +34,6 @@ def is_websocket_upgrade(request: WsRequest) -> bool:
 
 
 class WebUIGatewayEndpoint:
-    """Compose HTTP routing and WebSocket authentication on one listener."""
-
     def __init__(
         self,
         *,
@@ -56,7 +53,10 @@ class WebUIGatewayEndpoint:
         *,
         is_allowed: Callable[[str], bool],
     ) -> Any:
-        """Route one listener request to a WS handshake or the HTTP application."""
+        try:
+            self._http.bus.admission.check()
+        except RuntimeMaintenanceError:
+            return connection.respond(HTTPStatus.SERVICE_UNAVAILABLE, "Gateway update is being verified. Retry shortly.\n")
         got, query = parse_request_path(request.path)
         expected_ws = normalize_config_path(self._config.path)
         if got == expected_ws and is_websocket_upgrade(request):
@@ -80,7 +80,6 @@ class WebUIGatewayEndpoint:
         query: dict[str, list[str]],
         headers: Any = None,
     ) -> Any:
-        """Authorize a WebSocket upgrade and remember trusted WebUI connections."""
         if is_trusted_proxy_authenticated_request(connection, headers or {}, self._config):
             self.webui_connections.add(connection)
             return None
@@ -104,14 +103,10 @@ class WebUIGatewayEndpoint:
         return None
 
     def consume_issued_token(self, connection: ServerConnection, token: str) -> bool:
-        """Consume one issued token and record its WebUI audience when present."""
         audience = self._tokens.take_issued_token_audience(token)
         if audience == "webui":
             self.webui_connections.add(connection)
         return audience is not None
-
-    def is_webui_connection(self, connection: ServerConnection) -> bool:
-        return connection in self.webui_connections
 
     def discard_connection(self, connection: ServerConnection) -> None:
         self.webui_connections.discard(connection)

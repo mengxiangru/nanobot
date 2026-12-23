@@ -18,17 +18,14 @@ function setGeometry(
 
 function Example({
   mode = "buttons",
-  animateIndicator = true,
 }: {
-  mode?: "buttons" | "tabs";
-  animateIndicator?: boolean;
+  mode?: "buttons" | "tabs" | "radio";
 }) {
   const [value, setValue] = useState("summary");
   return (
     <SegmentedControl
       value={value}
       mode={mode}
-      animateIndicator={animateIndicator}
       ariaLabel="File edit display"
       options={[
         { value: "summary", label: "Summary" },
@@ -59,20 +56,28 @@ describe("SegmentedControl", () => {
       top: "4px",
       width: "64px",
       height: "24px",
-      transform: "translate3d(4px, 0, 0)",
     });
+    expect(indicator?.style.translate).toBe("4px 0");
+    expect(indicator?.style.scale).toBe("1 1");
     expect(indicator).toHaveAttribute("aria-hidden", "true");
     expect(indicator).toHaveAttribute("data-animate", "false");
 
     fireEvent.click(diff);
 
-    expect(indicator).toHaveStyle({
-      width: "48px",
-      transform: "translate3d(72px, 0, 0)",
-    });
+    expect(indicator).toHaveStyle({ width: "64px" });
+    expect(indicator?.style.translate).toBe("72px 0");
+    expect(indicator?.style.scale).toBe("0.75 1");
     expect(indicator).toHaveAttribute("data-animate", "true");
     expect(summary).toHaveAttribute("aria-pressed", "false");
     expect(diff).toHaveAttribute("aria-pressed", "true");
+
+    fireEvent(window, new Event("resize"));
+    expect(indicator).toHaveStyle({ width: "64px" });
+    setGeometry(diff, { left: 72, width: 96 });
+    fireEvent(window, new Event("resize"));
+    expect(indicator).toHaveStyle({ width: "96px" });
+    expect(indicator?.style.scale).toBe("1 1");
+    expect(indicator).toHaveAttribute("data-animate", "false");
   });
 
   it("uses roving focus and arrow-key activation for tabs", () => {
@@ -101,18 +106,21 @@ describe("SegmentedControl", () => {
     expect(diff).toHaveFocus();
   });
 
-  it("can disable motion when the set of segments is dynamic", () => {
-    const { container } = render(<Example animateIndicator={false} />);
-    const summary = screen.getByRole("button", { name: "Summary" });
-    const diff = screen.getByRole("button", { name: "Diff" });
-    setGeometry(summary, { left: 4, width: 64 });
-    setGeometry(diff, { left: 72, width: 48 });
+  it("exposes one checked radio and moves selection and focus with the keyboard", () => {
+    render(<Example mode="radio" />);
+    const summary = screen.getByRole("radio", { name: "Summary" });
+    const diff = screen.getByRole("radio", { name: "Diff" });
+    expect(summary).toBeChecked();
+    expect(summary).toHaveAttribute("tabindex", "0");
+    expect(diff).toHaveAttribute("tabindex", "-1");
 
-    fireEvent(window, new Event("resize"));
-    fireEvent.click(diff);
-
-    expect(
-      container.querySelector("[data-segmented-control-indicator]"),
-    ).toHaveAttribute("data-animate", "false");
+    summary.focus();
+    fireEvent.keyDown(summary, { key: "ArrowRight" });
+    expect(diff).toBeChecked();
+    expect(diff).toHaveFocus();
+    expect(summary).not.toBeChecked();
+    fireEvent.keyDown(diff, { key: "Home" });
+    expect(summary).toBeChecked();
+    expect(summary).toHaveFocus();
   });
 });

@@ -4,7 +4,7 @@ import type {
   ChannelConfigField,
   ChannelFieldSection,
   ChannelSetupRequirement,
-} from "@/components/settings/channels/catalog";
+} from "@/channel-plugins/catalog";
 import {
   CredentialForm,
   channelFieldInputId,
@@ -66,7 +66,7 @@ export function ChannelFieldGroups({
             {requirement.alternatives.map((alternative, alternativeIndex) => (
               <span key={alternative.join("|")} className="contents">
                 {alternativeIndex ? <span aria-hidden>{tx("settings.channels.or", "or")}</span> : null}
-                <span className="rounded-full bg-muted px-2 py-0.5 text-foreground/85">
+                <span className="rounded-full bg-muted px-2.5 py-0.5 text-foreground/85">
                   {alternative.map((key) => labels.get(key) ?? key.split(".").at(-1)).join(" + ")}
                 </span>
               </span>
@@ -79,7 +79,7 @@ export function ChannelFieldGroups({
         if (!sectionFields?.length) return null;
         return (
           <fieldset key={section} className="min-w-0">
-            <legend className={groups.size === 1 ? "sr-only" : "mb-2 text-[12px] font-medium text-muted-foreground"}>
+            <legend className={groups.size === 1 ? "sr-only" : "mb-2 text-ui-label text-muted-foreground"}>
               {channelFieldSectionLabel(section, tx, sectionLabels)}
             </legend>
             <div>

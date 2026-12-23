@@ -1,12 +1,9 @@
-"""Tests for FeishuChannel._resolve_mentions."""
-
 from types import SimpleNamespace
 
 from nanobot.channels.feishu.runtime import FeishuChannel
 
 
 def _mention(key: str, name: str, open_id: str = "", user_id: str = ""):
-    """Build a mock MentionEvent-like object."""
     id_obj = SimpleNamespace(open_id=open_id, user_id=user_id) if (open_id or user_id) else None
     return SimpleNamespace(key=key, name=name, id=id_obj)
 
@@ -26,7 +23,6 @@ class TestResolveMentions:
         assert "@Bob (ou_abc, user id: uid_456)" in result
 
     def test_mention_no_id_skipped(self):
-        """When mention has no id object, the placeholder is left unchanged."""
         text = "@_user_1 said hi"
         mentions = [SimpleNamespace(key="@_user_1", name="Charlie", id=None)]
         result = FeishuChannel._resolve_mentions(text, mentions)

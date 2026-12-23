@@ -1,10 +1,12 @@
 import type { Root } from "mdast";
+import { codeText } from "micromark-core-commonmark";
 import { factorySpace } from "micromark-factory-space";
-import type { Code, Construct, Effects, Extension, State, Token } from "micromark-util-types";
+import type { Code, Construct, Effects, Extension, State, Token, TokenizeContext } from "micromark-util-types";
 import type { Plugin } from "unified";
 import type {} from "micromark-extension-math";
 
 const BACKSLASH = 92;
+const BACKTICK = 96;
 const DOLLAR = 36;
 const LEFT_PAREN = 40;
 const RIGHT_PAREN = 41;
@@ -25,37 +27,49 @@ type ProcessorData = {
   micromarkExtensions?: Extension[];
 };
 
-const texMathSyntax: Extension = {
-  flow: {
-    [BACKSLASH]: {
-      tokenize: tokenizeTexMathFlow,
-      concrete: true,
-      name: "texMathFlow",
+function texMathSyntax(allowUnclosedFlow: boolean): Extension {
+  return {
+    flow: {
+      [BACKSLASH]: {
+        tokenize(effects, ok, nok) {
+          return tokenizeTexMathFlow(effects, ok, nok, allowUnclosedFlow);
+        },
+        concrete: true,
+        name: "texMathFlow",
+      },
+      [DOLLAR]: {
+        tokenize(effects, ok, nok) {
+          return tokenizeDollarMathFlow(effects, ok, nok, allowUnclosedFlow);
+        },
+        concrete: true,
+        name: "dollarMathFlow",
+      },
     },
-    [DOLLAR]: {
-      tokenize: tokenizeDollarMathFlow,
-      concrete: true,
-      name: "dollarMathFlow",
+    text: {
+      [BACKSLASH]: {
+        tokenize: tokenizeTexMathText,
+        name: "texMathText",
+      },
+      [DOLLAR]: {
+        tokenize: tokenizeGuardedDollarMathText,
+        name: "guardedDollarMathText",
+      },
     },
-  },
-  text: {
-    [BACKSLASH]: {
-      tokenize: tokenizeTexMathText,
-      name: "texMathText",
-    },
-    [DOLLAR]: {
-      tokenize: tokenizeGuardedDollarMathText,
-      name: "guardedDollarMathText",
-    },
-  },
-};
+  };
+}
 
-export const remarkTexMath: Plugin<[], Root> = function remarkTexMath() {
+interface TexMathOptions {
+  allowUnclosedFlow?: boolean;
+}
+
+export const remarkTexMath: Plugin<[TexMathOptions?], Root> = function remarkTexMath(
+  { allowUnclosedFlow = false } = {},
+) {
   const data = this.data() as ProcessorData;
   const micromarkExtensions =
     data.micromarkExtensions || (data.micromarkExtensions = []);
 
-  micromarkExtensions.push(texMathSyntax);
+  micromarkExtensions.push(texMathSyntax(allowUnclosedFlow));
 };
 
 function isLineEnding(code: Code): boolean {
@@ -93,12 +107,37 @@ const dollarMathFlowClose: Construct = {
   partial: true,
 };
 
-// Model output commonly uses `$...$`; numeric-only spans are usually prices, not formulas.
-function tokenizeGuardedDollarMathText(effects: Effects, ok: State, nok: State): State {
+const nonLazyContinuation: Construct = {
+  partial: true,
+  tokenize(effects, ok, nok) {
+    const lineStart: State = (code) => this.parser.lazy[this.now().line] ? nok(code) : ok(code);
+    return (code) => {
+      effects.enter("lineEnding");
+      effects.consume(code);
+      effects.exit("lineEnding");
+      return lineStart;
+    };
+  },
+};
+
+function tokenizeGuardedDollarMathText(
+  this: TokenizeContext, effects: Effects, ok: State, nok: State,
+): State {
+  const currentOffset = () => this.now().offset;
   let hasMathSignal = false;
   let hasContent = false;
   let firstDataCode: Code = null;
   let previousDataCode: Code = null;
+  let codeSpanEnd = 0;
+  const codeSpan: Construct = {
+    partial: true,
+    tokenize(effects, ok, nok) {
+      return codeText.tokenize.call(this, effects, (code) => {
+        codeSpanEnd = this.events[this.events.length - 1][1].end.offset;
+        return ok(code);
+      }, nok);
+    },
+  };
 
   return start;
 
@@ -123,7 +162,12 @@ function tokenizeGuardedDollarMathText(effects: Effects, ok: State, nok: State):
       return nok(code);
     }
 
+    if (code === BACKTICK && currentOffset() >= codeSpanEnd) {
+      return effects.check(codeSpan, data, unmatchedBackticks)(code);
+    }
+
     if (code === DOLLAR) {
+      if (currentOffset() < codeSpanEnd) return nok(code);
       effects.exit("mathTextData");
       effects.enter("mathTextSequence");
       effects.consume(code);
@@ -134,6 +178,12 @@ function tokenizeGuardedDollarMathText(effects: Effects, ok: State, nok: State):
 
     consumeData(code);
     return code === BACKSLASH ? escaped : data;
+  }
+
+  function unmatchedBackticks(code: Code): State | undefined {
+    if (code !== BACKTICK) return data(code);
+    consumeData(code);
+    return unmatchedBackticks;
   }
 
   function escaped(code: Code): State | undefined {
@@ -178,21 +228,35 @@ function tokenizeTexMathText(effects: Effects, ok: State, nok: State): State {
 
     effects.consume(code);
     effects.exit("mathTextSequence");
+    return between;
+  }
+
+  function between(code: Code): State | undefined {
+    if (code === null) return nok(code);
+
+    if (code === BACKSLASH) {
+      closeSequence = effects.enter("mathTextSequence");
+      effects.consume(code);
+      return close;
+    }
+
+    if (isLineEnding(code)) {
+      effects.enter("lineEnding");
+      effects.consume(code);
+      effects.exit("lineEnding");
+      return between;
+    }
+
+    // A TeX command can immediately follow the opener. Micromark rejects empty data tokens.
     effects.enter("mathTextData");
+    effects.consume(code);
     return data;
   }
 
   function data(code: Code): State | undefined {
-    if (code === null) {
+    if (code === null || code === BACKSLASH || isLineEnding(code)) {
       effects.exit("mathTextData");
-      return nok(code);
-    }
-
-    if (code === BACKSLASH) {
-      effects.exit("mathTextData");
-      closeSequence = effects.enter("mathTextSequence");
-      effects.consume(code);
-      return close;
+      return between(code);
     }
 
     effects.consume(code);
@@ -212,18 +276,25 @@ function tokenizeTexMathText(effects: Effects, ok: State, nok: State): State {
   }
 }
 
-function tokenizeTexMathFlow(effects: Effects, ok: State, nok: State): State {
-  return tokenizeMathFlow(effects, ok, nok, LEFT_BRACKET, BACKSLASH, texMathFlowClose);
+function tokenizeTexMathFlow(
+  effects: Effects, ok: State, nok: State, allowUnclosedFlow: boolean,
+): State {
+  return tokenizeMathFlow(
+    effects, ok, nok, LEFT_BRACKET, BACKSLASH, texMathFlowClose, allowUnclosedFlow,
+  );
 }
 
-// Treat text after an opening $$ as formula content, not Markdown fence metadata.
-function tokenizeDollarMathFlow(effects: Effects, ok: State, nok: State): State {
-  return tokenizeMathFlow(effects, ok, nok, DOLLAR, DOLLAR, dollarMathFlowClose);
+function tokenizeDollarMathFlow(
+  effects: Effects, ok: State, nok: State, allowUnclosedFlow: boolean,
+): State {
+  return tokenizeMathFlow(
+    effects, ok, nok, DOLLAR, DOLLAR, dollarMathFlowClose, allowUnclosedFlow,
+  );
 }
 
 function tokenizeMathFlow(
   effects: Effects, ok: State, nok: State,
-  openingTail: number, closingStart: number, closing: Construct,
+  openingTail: number, closingStart: number, closing: Construct, allowUnclosedFlow = false,
 ): State {
   return start;
 
@@ -245,20 +316,14 @@ function tokenizeMathFlow(
   }
 
   function afterOpen(code: Code): State | undefined {
-    // Leave longer dollar fences to remark-math.
     if (openingTail === DOLLAR && code === DOLLAR) return nok(code);
     return contentStart(code);
   }
 
   function contentStart(code: Code): State | undefined {
-    if (code === null) return nok(code);
+    if (code === null) return allowUnclosedFlow ? done(code) : nok(code);
 
-    if (isLineEnding(code)) {
-      effects.enter("lineEnding");
-      effects.consume(code);
-      effects.exit("lineEnding");
-      return contentStart;
-    }
+    if (isLineEnding(code)) return beforeLineEnding(code);
 
     if (code === closingStart) {
       return effects.attempt(closing, done, contentStartAfterDelimiter)(code);
@@ -271,15 +336,12 @@ function tokenizeMathFlow(
   function content(code: Code): State | undefined {
     if (code === null) {
       effects.exit("mathFlowValue");
-      return nok(code);
+      return allowUnclosedFlow ? done(code) : nok(code);
     }
 
     if (isLineEnding(code)) {
       effects.exit("mathFlowValue");
-      effects.enter("lineEnding");
-      effects.consume(code);
-      effects.exit("lineEnding");
-      return contentStart;
+      return beforeLineEnding(code);
     }
 
     if (code === closingStart) {
@@ -289,6 +351,19 @@ function tokenizeMathFlow(
 
     effects.consume(code);
     return openingTail === DOLLAR && code === BACKSLASH ? escaped : content;
+  }
+
+  function beforeLineEnding(code: Code): State | undefined {
+    return allowUnclosedFlow
+      ? effects.check(nonLazyContinuation, consumeLineEnding, done)(code)
+      : consumeLineEnding(code);
+  }
+
+  function consumeLineEnding(code: Code): State | undefined {
+    effects.enter("lineEnding");
+    effects.consume(code);
+    effects.exit("lineEnding");
+    return contentStart;
   }
 
   function escaped(code: Code): State | undefined {
@@ -305,12 +380,11 @@ function tokenizeMathFlow(
 
   function done(code: Code): State | undefined {
     effects.exit("mathFlow");
-    if (openingTail === DOLLAR) return factorySpace(effects, afterClose, "whitespace")(code);
-    return ok(code);
+    return factorySpace(effects, afterClose, "whitespace")(code);
   }
 
+  // Micromark flow constructs must end at EOL or EOF, even with Remend's synthetic link suffixes.
   function afterClose(code: Code): State | undefined {
-    // Inline formulas followed by prose belong to remark-math's text tokenizer.
     return code === null || isLineEnding(code) ? ok(code) : nok(code);
   }
 }

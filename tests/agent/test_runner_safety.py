@@ -1,5 +1,3 @@
-"""Tests for AgentRunner security: workspace violations, SSRF, shell guard, throttling."""
-
 from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock
@@ -16,14 +14,6 @@ from nanobot.providers.base import LLMResponse, ToolCallRequest
 _MAX_TOOL_RESULT_CHARS = AgentDefaults().max_tool_result_chars
 
 async def test_runner_does_not_abort_on_workspace_violation_anymore():
-    """v2 behavior: workspace-bound rejections are *soft* tool errors.
-
-    Previously (PR #3493) any workspace boundary error became a fatal
-    RuntimeError that aborted the turn. That silently killed legitimate
-    workspace commands once the heuristic guard misfired (#3599 #3605), so
-    we now hand the error back to the LLM as a recoverable tool result and
-    rely on ``repeated_workspace_violation_error`` to throttle bypass loops.
-    """
     provider = MagicMock()
     provider.chat_stream_with_retry = AsyncMock(side_effect=[
         LLMResponse(
@@ -59,27 +49,22 @@ async def test_runner_does_not_abort_on_workspace_violation_anymore():
     assert result.error is None
     assert result.final_content == "ok, telling the user instead"
     assert result.tool_events and result.tool_events[0]["status"] == "error"
-    # Detail still carries the workspace_violation breadcrumb for telemetry,
-    # but the runner did not raise.
     assert "workspace_violation" in result.tool_events[0]["detail"]
 
 
 def test_is_ssrf_violation_recognizes_private_url_blocks():
-    """SSRF rejections are classified separately from workspace boundaries."""
     ssrf_msg = "Error: Command blocked by safety guard (internal/private URL detected)"
     assert is_ssrf_violation(ssrf_msg) is True
     assert is_ssrf_violation(
         "URL validation failed: Blocked: host resolves to private/internal address 192.168.1.2"
     ) is True
 
-    # Workspace-bound markers are NOT classified as SSRF.
     assert is_ssrf_violation(
         "Error: Command blocked by safety guard (path outside working dir)"
     ) is False
     assert is_ssrf_violation(
         "Path /tmp/x is outside allowed directory /ws"
     ) is False
-    # Deny / allowlist filter messages stay non-fatal too.
     assert is_ssrf_violation(
         "Error: Command blocked by deny pattern filter"
     ) is False
@@ -87,7 +72,6 @@ def test_is_ssrf_violation_recognizes_private_url_blocks():
 
 @pytest.mark.asyncio
 async def test_runner_returns_non_retryable_hint_on_ssrf_violation():
-    """SSRF stays blocked, but the runtime gives the LLM a final chance to recover."""
     provider = MagicMock()
     provider.chat_stream_with_retry = AsyncMock(side_effect=[
         LLMResponse(
@@ -125,20 +109,13 @@ async def test_runner_returns_non_retryable_hint_on_ssrf_violation():
     assert result.tool_events and result.tool_events[0]["detail"].startswith("ssrf_violation:")
     tool_messages = [m for m in result.messages if m.get("role") == "tool"]
     assert tool_messages
-    assert "non-bypassable security boundary" in tool_messages[0]["content"]
+    assert "The URL safety check blocked this request" in tool_messages[0]["content"]
     assert "Do not retry" in tool_messages[0]["content"]
     assert "tools.ssrfWhitelist" in tool_messages[0]["content"]
 
 
 @pytest.mark.asyncio
 async def test_runner_lets_llm_recover_from_shell_guard_path_outside():
-    """Reporter scenario for #3599 / #3605 -- guard hit, agent recovers.
-
-    The shell `_guard_command` heuristic fires on `2>/dev/null`-style
-    redirects and other shell idioms. Before v2 that abort'd the whole
-    turn (silent hang on Telegram per #3605); now the LLM gets the soft
-    error back and can finalize on the next iteration.
-    """
     provider = MagicMock()
     captured_second_call: list[dict] = []
 
@@ -180,19 +157,26 @@ async def test_runner_lets_llm_recover_from_shell_guard_path_outside():
     assert result.error is None
     assert result.final_content == "recovered final answer"
     assert result.tool_events and result.tool_events[0]["status"] == "error"
-    # v2: detail keeps the breadcrumb but the runner did not raise.
     assert "workspace_violation" in result.tool_events[0]["detail"]
+    calls = [
+        call
+        for message in captured_second_call if message.get("role") == "assistant"
+        for call in message.get("tool_calls", []) if call["id"] == "call_blocked"
+    ]
+    assert len(calls) == 1
+    assert calls[0]["function"]["name"] == "exec"
+    rejections = [
+        message for message in captured_second_call
+        if message.get("role") == "tool" and message.get("tool_call_id") == "call_blocked"
+    ]
+    assert len(rejections) == 1
+    assert rejections[0]["name"] == "exec"
+    assert "Command blocked by safety guard (path outside working dir)" in rejections[0]["content"]
+    assert "Consider this result in the context of the user's goal" in rejections[0]["content"]
 
 
 @pytest.mark.asyncio
 async def test_runner_throttles_repeated_workspace_bypass_attempts():
-    """#3493 motivation: stop the LLM bypass loop without aborting the turn.
-
-    LLM keeps switching tools (read_file -> exec cat -> python -c open(...))
-    against the same outside path. After the soft retry budget is exhausted
-    the runner replaces the tool result with a hard "stop trying" message
-    so the model finally gives up and surfaces the boundary to the user.
-    """
     bypass_attempts = [
         ToolCallRequest(
             id=f"a{i}", name="exec",
@@ -225,12 +209,9 @@ async def test_runner_throttles_repeated_workspace_bypass_attempts():
         max_tool_result_chars=_MAX_TOOL_RESULT_CHARS,
     ))
 
-    # All 4 bypass attempts surface to the LLM (no fatal abort), and the
-    # runner finally completes once the LLM stops asking.
     assert result.stop_reason != "tool_error"
     assert result.error is None
     assert result.final_content == "ok telling user"
-    # The third+ attempts must have been escalated -- look at the events.
     escalated = [
         ev for ev in result.tool_events
         if ev["status"] == "error"

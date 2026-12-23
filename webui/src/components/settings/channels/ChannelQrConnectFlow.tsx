@@ -1,10 +1,5 @@
-import { channelValidationMessage } from "./validationMessages";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import QRCode from "qrcode";
-import { Check, Loader2, RotateCcw } from "lucide-react";
-import { useTranslation } from "react-i18next";
 
-import { Button } from "@/components/ui/button";
 import { usePageVisibility } from "@/hooks/usePageVisibility";
 import {
   cancelChannelConnect,
@@ -17,25 +12,12 @@ import type {
 } from "@/lib/types";
 import { useClient } from "@/providers/ClientProvider";
 
-export type ChannelQrConnectLabels = {
-  qrAlt: string;
-  scanTitle: string;
-  scanDescription: string;
-  waiting: string;
-  connected: string;
-  stopped: string;
-  connecting: string;
-  scanAgain: string;
-  connect: string;
-};
-
-export type ChannelQrConnectPendingContext = {
-  connect: ChannelConnectPayload;
-  busy: boolean;
-  poll: (
-    params?: Readonly<Record<string, string>>,
-  ) => Promise<ChannelConnectPayload | null>;
-};
+import {
+  ChannelQrConnectFlowView,
+  type ChannelQrConnectFlowViewProps,
+  type ChannelQrConnectLabels,
+  type ChannelQrConnectPendingContext,
+} from "./ChannelQrConnectFlowView";
 
 export function ChannelQrConnectFlow({
   channelName,
@@ -43,72 +25,88 @@ export function ChannelQrConnectFlow({
   idleLabel,
   connectRequestId,
   forceOnRepeat = false,
+  connected = false,
   autoStart = false,
   minimalPending = false,
+  showQrCode = true,
+  cancelWhenHidden = false,
   labels,
   onFeaturesUpdate,
   pausePolling,
   renderPending,
   resolveMessage,
   suppressSucceeded = false,
+  onActiveChange,
+  renderActions,
+  renderView,
 }: {
-  token: string;
   channelName: string;
   startParams?: Readonly<Record<string, string | boolean>>;
   idleLabel?: string;
   connectRequestId?: number;
   forceOnRepeat?: boolean;
+  connected?: boolean;
   autoStart?: boolean;
   minimalPending?: boolean;
+  showQrCode?: boolean;
+  cancelWhenHidden?: boolean;
   labels: ChannelQrConnectLabels;
   onFeaturesUpdate: (payload: NanobotFeaturesPayload) => void;
   pausePolling?: (payload: ChannelConnectPayload) => boolean;
   renderPending?: (context: ChannelQrConnectPendingContext) => ReactNode;
   resolveMessage?: (payload: ChannelConnectPayload) => string | undefined;
   suppressSucceeded?: boolean;
+  onActiveChange?: (active: boolean) => void;
+  renderActions?: (connectButton: ReactNode) => ReactNode;
+  renderView?: (props: ChannelQrConnectFlowViewProps) => ReactNode;
 }) {
   const { client } = useClient();
   const pageVisible = usePageVisibility();
-  const { t } = useTranslation();
-  const tx = (key: string, fallback: string) => t(key, { defaultValue: fallback });
   const [connect, setConnect] = useState<ChannelConnectPayload | null>(null);
-  const [qrDataUrl, setQrDataUrl] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{
+    action: NonNullable<ChannelQrConnectFlowViewProps["errorAction"]>;
+    message: string;
+  } | null>(null);
   const handledRequestId = useRef(0);
   const autoStarted = useRef(false);
   const pollInFlight = useRef(false);
+  const mountedRef = useRef(true);
+  const clientRef = useRef(client);
+  clientRef.current = client;
+  const onFeaturesUpdateRef = useRef(onFeaturesUpdate);
+  onFeaturesUpdateRef.current = onFeaturesUpdate;
+  const onActiveChangeRef = useRef(onActiveChange);
+  onActiveChangeRef.current = onActiveChange;
+  const startParamsRef = useRef(startParams);
+  startParamsRef.current = startParams;
+  const activeSessionRef = useRef<{ channelName: string; sessionId: string } | null>(null);
+  const prevCancelWhenHiddenRef = useRef(cancelWhenHidden);
 
   const pending = connect?.status === "pending";
-  const succeeded = connect?.status === "succeeded";
-  const canStart = !pending && !busy;
-  const pollingPaused = Boolean(connect && pausePolling?.(connect));
-  const displayMessage = connect
-    ? resolveMessage?.(connect) ?? (connect.message ? channelValidationMessage(connect.message, t) : undefined)
-    : undefined;
+  activeSessionRef.current = pending && connect?.session_id
+    ? { channelName, sessionId: connect.session_id }
+    : null;
 
   useEffect(() => {
-    if (!connect?.qr_url) {
-      setQrDataUrl("");
-      return;
-    }
-    let cancelled = false;
-    void QRCode.toDataURL(connect.qr_url, {
-      width: 184,
-      margin: 1,
-      color: { dark: "#111827", light: "#ffffff" },
-    })
-      .then((url) => {
-        if (!cancelled) setQrDataUrl(url);
-      })
-      .catch(() => {
-        if (!cancelled) setQrDataUrl("");
-      });
+    mountedRef.current = true;
     return () => {
-      cancelled = true;
+      mountedRef.current = false;
+      const active = activeSessionRef.current;
+      if (!active) return;
+      activeSessionRef.current = null;
+      void cancelChannelConnect(
+        clientRef.current,
+        active.channelName,
+        active.sessionId,
+      ).catch(() => {});
     };
-  }, [connect?.qr_url]);
+  }, []);
 
+  useEffect(() => {
+    onActiveChangeRef.current?.(pending || busy);
+  }, [pending, busy]);
+  const pollingPaused = Boolean(connect && pausePolling?.(connect));
   useEffect(() => {
     if (
       !connect?.session_id
@@ -127,20 +125,25 @@ export function ChannelQrConnectFlow({
           channelName,
           sessionId,
         );
-        if (cancelled) return;
+        const stillCurrentSession = mountedRef.current
+          && activeSessionRef.current?.sessionId === sessionId;
+        if (cancelled && !(stillCurrentSession && payload.status !== "pending")) return;
+        if (!mountedRef.current) return;
+        if (payload.status !== "pending") {
+          activeSessionRef.current = null;
+        }
         setConnect((current) => ({
           ...(current ?? payload),
           ...payload,
           qr_url: payload.qr_url ?? current?.qr_url,
         }));
         if (payload.nanobot_features) {
-          onFeaturesUpdate(payload.nanobot_features);
+          onFeaturesUpdateRef.current(payload.nanobot_features);
         }
-        if (payload.status !== "pending") {
-          setError(null);
-        }
+        setError((current) => payload.status !== "pending" || current?.action === "poll" ? null : current);
       } catch (err) {
-        if (!cancelled) setError((err as Error).message);
+        if (!cancelled && mountedRef.current) setError((current) => current?.action === "cancel"
+          ? current : { action: "poll", message: (err as Error).message });
       } finally {
         pollInFlight.current = false;
       }
@@ -161,7 +164,6 @@ export function ChannelQrConnectFlow({
     connect?.interval_ms,
     connect?.session_id,
     connect?.status,
-    onFeaturesUpdate,
     pageVisible,
     pollingPaused,
   ]);
@@ -171,16 +173,34 @@ export function ChannelQrConnectFlow({
     setError(null);
     try {
       const payload = await startChannelConnect(client, channelName, {
-        ...startParams,
+        ...startParamsRef.current,
         ...(force ? { force: true } : {}),
       });
+      if (!mountedRef.current) {
+        if (payload.status === "pending" && payload.session_id) {
+          void cancelChannelConnect(client, channelName, payload.session_id).catch(() => {});
+        }
+        return;
+      }
+      if (payload.status === "pending" && payload.session_id) {
+        activeSessionRef.current = { channelName, sessionId: payload.session_id };
+      } else {
+        activeSessionRef.current = null;
+      }
       setConnect(payload);
+      if (payload.nanobot_features) {
+        onFeaturesUpdateRef.current(payload.nanobot_features);
+      }
     } catch (err) {
-      setError((err as Error).message);
+      if (mountedRef.current) {
+        setError({ action: "start", message: (err as Error).message });
+      }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
-  }, [channelName, client, startParams]);
+  }, [channelName, client]);
 
   useEffect(() => {
     const requested = Boolean(connectRequestId && connectRequestId !== handledRequestId.current);
@@ -190,8 +210,10 @@ export function ChannelQrConnectFlow({
     void start();
   }, [autoStart, connectRequestId, start]);
 
-  const cancel = async () => {
-    if (!connect?.session_id) {
+  const cancel = useCallback(async () => {
+    const sessionId = activeSessionRef.current?.sessionId ?? connect?.session_id;
+    if (!sessionId) {
+      activeSessionRef.current = null;
       setConnect(null);
       return;
     }
@@ -200,15 +222,30 @@ export function ChannelQrConnectFlow({
       const payload = await cancelChannelConnect(
         client,
         channelName,
-        connect.session_id,
+        sessionId,
       );
+      if (!mountedRef.current) return;
+      activeSessionRef.current = null;
       setConnect(payload);
+      setError(null);
     } catch (err) {
-      setError((err as Error).message);
+      if (mountedRef.current) {
+        setError({ action: "cancel", message: (err as Error).message });
+      }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
-  };
+  }, [channelName, client, connect?.session_id]);
+
+  useEffect(() => {
+    const enteredHidden = cancelWhenHidden && !prevCancelWhenHiddenRef.current;
+    prevCancelWhenHiddenRef.current = cancelWhenHidden;
+    if (enteredHidden && pending && connect?.session_id) {
+      void cancel();
+    }
+  }, [cancelWhenHidden, pending, connect?.session_id, cancel]);
 
   const submitPoll = async (
     params: Readonly<Record<string, string>> = {},
@@ -223,131 +260,52 @@ export function ChannelQrConnectFlow({
         connect.session_id,
         params,
       );
+      if (!mountedRef.current) return payload;
+      if (payload.status !== "pending") {
+        activeSessionRef.current = null;
+      }
       setConnect((current) => ({
         ...(current ?? payload),
         ...payload,
         qr_url: payload.qr_url ?? current?.qr_url,
       }));
       if (payload.nanobot_features) {
-        onFeaturesUpdate(payload.nanobot_features);
+        onFeaturesUpdateRef.current(payload.nanobot_features);
       }
       if (payload.status !== "pending") {
         setError(null);
       }
       return payload;
     } catch (err) {
-      setError((err as Error).message);
+      if (mountedRef.current) {
+        setError({ action: "poll", message: (err as Error).message });
+      }
       return null;
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   };
 
-  return (
-    <div className="mt-3 space-y-3">
-      {autoStart && busy && !connect ? (
-        <div role="status" className="grid min-h-[228px] place-items-center">
-          <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" aria-hidden />
-          <span className="sr-only">{labels.connecting}</span>
-        </div>
-      ) : null}
-      {pending && minimalPending ? (
-        <div className="flex min-h-[228px] flex-col items-center justify-center gap-4 py-4">
-          <div className="grid h-[196px] w-[196px] place-items-center rounded-control bg-background shadow-[inset_0_0_0_1px_oklch(0_0_0/0.1)] dark:shadow-[inset_0_0_0_1px_oklch(1_0_0/0.1)]">
-            {qrDataUrl ? (
-              <img
-                src={qrDataUrl}
-                alt={labels.qrAlt}
-                className="h-[184px] w-[184px]"
-              />
-            ) : (
-              <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" aria-hidden />
-            )}
-          </div>
-          {renderPending?.({ connect, busy, poll: submitPoll })}
-        </div>
-      ) : pending ? (
-        <div className="grid gap-4 rounded-control border border-border/70 p-4 sm:grid-cols-[auto_minmax(0,1fr)]">
-          <div className="grid h-[196px] w-[196px] place-items-center rounded-control border border-border/60 bg-background">
-            {qrDataUrl ? (
-              <img
-                src={qrDataUrl}
-                alt={labels.qrAlt}
-                className="h-[184px] w-[184px]"
-              />
-            ) : (
-              <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" aria-hidden />
-            )}
-          </div>
-          <div className="flex min-w-0 flex-col justify-center">
-            <div className="text-[13px] font-semibold text-foreground">
-              {labels.scanTitle}
-            </div>
-            <p className="mt-1 text-[12.5px] leading-5 text-muted-foreground">
-              {qrDataUrl ? labels.scanDescription : null}
-            </p>
-            {renderPending?.({ connect, busy, poll: submitPoll }) ?? (
-              <div className="mt-3 flex items-center gap-2 text-[12px] text-muted-foreground">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-                {qrDataUrl ? labels.waiting : labels.connecting}
-              </div>
-            )}
-            <div className="mt-4 flex flex-wrap justify-end gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="h-8 rounded-full px-3 text-[12px] font-semibold"
-                onClick={() => void cancel()}
-                disabled={busy}
-              >
-                {tx("settings.actions.cancel", "Cancel")}
-              </Button>
-            </div>
-          </div>
-        </div>
-      ) : null}
-
-      {succeeded && !suppressSucceeded ? (
-        <div className="flex items-center gap-2 rounded-control border border-emerald-500/20 px-3 py-2 text-[12px] font-medium text-emerald-700 dark:text-emerald-200">
-          <Check className="h-3.5 w-3.5" aria-hidden />
-          {displayMessage ?? labels.connected}
-        </div>
-      ) : null}
-
-      {connect && ["expired", "failed", "cancelled"].includes(connect.status) ? (
-        <div className="rounded-control border border-border/60 px-3 py-2 text-[12px] leading-5 text-muted-foreground">
-          {displayMessage || labels.stopped}
-        </div>
-      ) : null}
-
-      {error ? (
-        <div className="rounded-control border border-destructive/20 px-3 py-2 text-[12px] leading-5 text-destructive">
-          {error}
-        </div>
-      ) : null}
-
-      {!pending && !(autoStart && busy && !connect) ? <div className="flex flex-wrap justify-end gap-2">
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          className="h-8 rounded-full border-border/65 bg-background/80 px-3 text-[12px] font-semibold settings-hover"
-          onClick={() => void start(forceOnRepeat && succeeded)}
-          disabled={!canStart}
-        >
-          {busy ? (
-            <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" aria-hidden />
-          ) : succeeded ? (
-            <RotateCcw className="mr-1.5 h-3.5 w-3.5" aria-hidden />
-          ) : null}
-          {pending
-            ? labels.connecting
-            : succeeded
-              ? labels.scanAgain
-              : idleLabel ?? labels.connect}
-        </Button>
-      </div> : null}
-    </div>
-  );
+  const viewProps: ChannelQrConnectFlowViewProps = {
+    connect,
+    busy,
+    error: error?.message ?? null,
+    errorAction: error?.action,
+    onStart: () => void start(forceOnRepeat && (pending || connected || connect?.status === "succeeded")),
+    onCancel: () => void cancel(),
+    onPoll: submitPoll,
+    idleLabel,
+    connected,
+    autoStart,
+    minimalPending,
+    showQrCode,
+    labels,
+    renderPending,
+    resolveMessage,
+    suppressSucceeded,
+    renderActions,
+  };
+  return renderView ? renderView(viewProps) : <ChannelQrConnectFlowView {...viewProps} />;
 }

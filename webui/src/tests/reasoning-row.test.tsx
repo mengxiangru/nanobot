@@ -4,11 +4,17 @@ import { expect, it } from "vitest";
 
 import { ReasoningRow } from "@/components/thread/activity/ReasoningRow";
 
-it("shows the reasoning preview in the shared tooltip on hover and keyboard focus", async () => {
+it("shows clipped reasoning in the shared tooltip on hover and keyboard focus", async () => {
   const user = userEvent.setup();
   const text = 'The user is saying "hi" again. I should respond in Chinese, concisely and in a friendly manner.';
   const { container } = render(<ReasoningRow text={text} streaming={false} />);
   const line = screen.getByTestId("activity-line");
+
+  const clippedLabel = line.querySelector(".truncate") as HTMLElement;
+  Object.defineProperties(clippedLabel, {
+    clientWidth: { value: 100 },
+    scrollWidth: { value: 200 },
+  });
 
   expect(container.querySelector("[title]")).toBeNull();
   await user.hover(line);
@@ -40,6 +46,20 @@ it("bounds reasoning text without repainting a truncated label and keeps the com
   await user.keyboard("{Escape}");
   expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
   expect(line.textContent).toBe(text.slice(0, 512) + "…");
+});
+
+it("uses the motion-safe loading ring while streaming and an editorial bar when done", () => {
+  const { rerender } = render(<ReasoningRow text="Working" streaming />);
+  const streamingMarker = screen.getByTestId("activity-reasoning-marker");
+  expect(streamingMarker).toHaveAttribute("data-state", "thinking");
+  expect(streamingMarker.querySelector(".loading-ring-arc")).toBeInTheDocument();
+  expect(streamingMarker).not.toHaveClass("animate-spin");
+
+  rerender(<ReasoningRow text="Working" streaming={false} />);
+  const doneMarker = screen.getByTestId("activity-reasoning-marker");
+  expect(doneMarker).toHaveAttribute("data-state", "done");
+  expect(doneMarker.querySelector(".loading-ring-arc")).toBeNull();
+  expect(doneMarker).not.toHaveClass("animate-spin");
 });
 
 it("keeps the existing text animation for short active reasoning", () => {

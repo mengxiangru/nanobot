@@ -1,329 +1,105 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { PointerEvent as ReactPointerEvent, ReactNode } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 
 import { FilePreviewAvailabilityProvider } from "@/components/FilePreviewAvailabilityContext";
-import { FilePreviewPanel } from "@/components/FilePreviewPanel";
+import { LinkPreviewProvider } from "@/components/link-preview-context";
+import { FileActionsProvider } from "@/components/file-actions-context";
 import { SessionHandleLabel } from "@/components/SessionHandleLabel";
-import { PromptNavigator } from "@/components/thread/PromptNavigator";
-import { RecoveryNotice } from "@/components/thread/RecoveryNotice";
-import { SessionInfoPopover } from "@/components/thread/SessionInfoPopover";
-import { ThreadComposer } from "@/components/thread/ThreadComposer";
+import { useSandboxNotice } from "@/components/thread/useSandboxNotice";
+import {
+  SubagentTasksContext,
+  type SubagentTasksContextValue,
+} from "@/components/thread/subagent-tasks-context";
 import type {
-  ComposerContextUsage,
-  ComposerRoundUsage,
-} from "@/components/thread/ComposerUsagePopover";
-import {
-  modelPresetOptionsFromSettings,
-  toModelBadgeInfo,
-} from "@/components/thread/model-preset";
-import { ThreadHeader } from "@/components/thread/ThreadHeader";
-import { StreamErrorNotice } from "@/components/thread/StreamErrorNotice";
-import { ThreadViewport, type ThreadViewportHandle } from "@/components/thread/ThreadViewport";
-import { useNanobotStream, type SendAttachment, type SendOptions } from "@/hooks/useNanobotStream";
-import { useSessionHistory } from "@/hooks/useSessions";
-import {
-  ApiError,
-  fetchFilePreviewAvailability,
-  fetchInstalledCliApps,
-  fetchMcpPresets,
-  fetchSettings,
-  fetchWebuiThreadTraceDetail,
-  listSlashCommands,
-} from "@/lib/api";
-import {
-  CLI_APPS_CHANGED_EVENT,
-  installedCliAppsFromPayload,
-  isCliAppsPayload,
-} from "@/lib/cli-app-events";
-import {
-  MCP_PRESETS_CHANGED_EVENT,
-  installedMcpPresetsFromPayload,
-  isMcpPresetsPayload,
-} from "@/lib/mcp-preset-events";
-import type { CanonicalRunSnapshot, StreamError } from "@/lib/nanobot-client";
+  SubagentComposerSlotProps,
+  SubagentHandoffMessage,
+} from "@/components/thread/SubagentTasks";
+import { latestSubagentInputKey, resolveParentSession } from "@/lib/subagent-tasks";
+import type { ComposerDraftStore, DraftQuote } from "@/lib/composer-draft";
+import { SelectionToolbarContext } from "./selection-toolbar-context";
+import { QuoteHighlights, revealQuote } from "./quote-ranges";
+import { ThreadComposer } from "@/components/thread/ThreadComposer";
+import { ShakeBox } from "@/components/ui/motion-primitives";
+import { useGatewayOfflineState } from "@/hooks/useGatewayOfflineState";
+import { ComposerUsagePopover, preloadContextInspector, type ComposerUsageControl } from "@/components/thread/ComposerUsagePopover";
+import { toModelBadgeInfo } from "@/components/thread/model-preset";
+import { ThreadHeader, ThreadHeaderActions } from "@/components/thread/ThreadHeader";
+import { ThreadLoadingSkeleton } from "@/components/thread/ThreadLoadingSkeleton";
+import { PersistentToast, ThreadToastViewport, ToastProvider, useToast } from "@/components/ui/toast";
+import { modelFailureLine } from "@/lib/model-request-failure";
+import type { ThreadViewportHandle } from "@/components/thread/ThreadViewport";
+import { ThreadThemeScene } from "@/components/thread/ThreadThemeScene";
+import { WelcomeThreadViewport } from "@/components/thread/WelcomeThreadViewport";
+import { ExecSessionCommandsContext } from "@/components/thread/activity/exec-session-context";
+import type { FilePreviewStore } from "@/hooks/useFilePreviewState";
+import type { SearchMessageTarget } from "@/lib/history-search";
+import { McpCatalogContext } from "@/hooks/useMcpPresetCatalog";
+import type { StreamError } from "@/lib/nanobot-client";
 import type {
   ChatSummary,
-  RoundUsage,
   SettingsPayload,
-  SlashCommand,
   SkillSummary,
   UIMessage,
   WorkspaceScopePayload,
   WorkspacesPayload,
 } from "@/lib/types";
-import { projectWebuiThreadMessages } from "@/lib/thread-display-compat";
-import { ThreadMessageCache } from "@/lib/thread-message-cache";
+import type { ThreadMessageCache } from "@/lib/thread-message-cache";
+import { providerDisplayLabel } from "@/lib/provider-brand";
+import { lazyWithPreload } from "@/lib/lazy-with-preload";
 import { cn } from "@/lib/utils";
 import { useClient } from "@/providers/ClientProvider";
+import { useThreadUsage } from "./useThreadUsage";
+import { useThreadMentionCatalogs, useThreadSlashCommands } from "./useThreadCatalogs";
+import { useThreadFileAvailability } from "./useThreadFiles";
+import { useThreadPane, preloadThreadPreviewPane } from "./useThreadPane";
+import { useThreadPaneLayout, usePromptNavigatorTrigger } from "./useThreadPaneLayout";
+import { useThreadModel } from "./useThreadModel";
+import { useThreadHistoryRefresh } from "./useThreadHistory";
+import { useThreadDelivery, type FirstMessageOptions } from "./useThreadDelivery";
+import { useThreadDraft } from "./useThreadDraft";
+import { useThreadSession, useThreadQueueCompletions } from "./useThreadSession";
+import { useThreadWorkspace } from "./useThreadWorkspace";
+import { useThreadGoal, preloadGoalIsland } from "./useThreadGoal";
+import { LazyThreadConversationViewport } from "./lazy-thread-viewport";
 
-type MessageShape = Pick<UIMessage, "role" | "kind" | "content" | "isStreaming" | "turnId">;
+const SubagentTasksHost = lazyWithPreload(() =>
+  import("@/components/thread/SubagentTasks").then(({ SubagentTasksHost: component }) => ({ default: component })),
+);
+const SubagentTaskDock = lazyWithPreload(() =>
+  import("@/components/thread/SubagentTaskDock").then(({ SubagentTaskDock: component }) => ({ default: component })),
+);
+const SessionInfoPopover = lazyWithPreload(() =>
+  import("@/components/thread/SessionInfoPopover").then(({ SessionInfoPopover: component }) => ({ default: component })),
+);
+const PromptNavigator = lazyWithPreload(() =>
+  import("@/components/thread/PromptNavigator").then(({ PromptNavigator: component }) => ({ default: component })),
+);
+const RecoveryNotice = lazyWithPreload(() =>
+  import("@/components/thread/RecoveryNotice").then(({ RecoveryNotice: component }) => ({ default: component })),
+);
+const StreamErrorNotice = lazyWithPreload(() =>
+  import("@/components/thread/StreamErrorNotice").then(({ StreamErrorNotice: component }) => ({ default: component })),
+);
+const SandboxNotice = lazyWithPreload(() =>
+  import("@/components/thread/SandboxNotice").then(({ SandboxNotice: component }) => ({ default: component })),
+);
 
-interface PendingCanonicalHydrate {
-  historyLineage: number;
-  historyVersion: number;
-  runGeneration: number;
-  uiBaseline: MessageShape[];
-  uiLineage: number | null;
-  uiRevision: number;
-}
-
-interface PendingHistoryLineageCommit {
-  lineage: number;
-  messages: UIMessage[];
-}
-
-interface PendingCanonicalCommit {
-  canonicalSnapshot: CanonicalRunSnapshot;
-  completedTurnIds: string[];
-  expectedUiRevision: number;
-  historyLineage: number;
-  historyVersion: number;
-  hydrate: PendingCanonicalHydrate;
-  messages: UIMessage[];
-  previousMessages: UIMessage[];
-}
-
-function sameMessageShape(a: MessageShape, b: MessageShape): boolean {
-  return (
-    a.role === b.role
-    && (a.kind ?? "") === (b.kind ?? "")
-    && a.content === b.content
-    && (!a.turnId || !b.turnId || a.turnId === b.turnId)
-  );
-}
-
-function latestComposerContextUsage(messages: UIMessage[]): ComposerContextUsage | null {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index];
-    if (message.kind === "compaction" && message.compaction?.phase === "succeeded") {
-      return null;
-    }
-    const contextTokens = message.usage?.context_tokens;
-    if (
-      message.role !== "assistant"
-      || message.kind === "trace"
-      || message.isStreaming
-      || typeof contextTokens !== "number"
-      || !Number.isFinite(contextTokens)
-      || contextTokens < 0
-    ) {
-      continue;
-    }
-    return {
-      contextTokens,
-      ...(typeof message.contextWindowTokens === "number"
-        ? { contextWindowTokens: message.contextWindowTokens }
-        : {}),
-    };
-  }
-  return null;
-}
-
-function recentComposerRoundUsage(messages: UIMessage[]): ComposerRoundUsage[] {
-  const recent: ComposerRoundUsage[] = [];
-  const seenTurns = new Set<string>();
-  for (let index = messages.length - 1; index >= 0 && recent.length < 8; index -= 1) {
-    const message = messages[index];
-    const turnKey = message.turnId || message.id;
-    if (
-      message.role !== "assistant"
-      || message.kind === "trace"
-      || message.isStreaming
-      || seenTurns.has(turnKey)
-    ) {
-      continue;
-    }
-
-    seenTurns.add(turnKey);
-    const rounds: RoundUsage[] = message.roundUsages ?? [];
-    for (let roundIndex = rounds.length - 1; roundIndex >= 0; roundIndex -= 1) {
-      const round = rounds[roundIndex];
-      const inputTokens = round.prompt_tokens;
-      if (
-        recent.length >= 8
-        || typeof inputTokens !== "number"
-        || !Number.isFinite(inputTokens)
-        || inputTokens <= 0
-      ) {
-        continue;
-      }
-      const outputTokens = round.completion_tokens;
-      const cachedTokens = round.cached_tokens;
-      const estimatedTokens = round.estimated_tokens;
-      const generationMs = round.generation_ms;
-      recent.push({
-        id: `${turnKey}:${roundIndex}`,
-        timestamp: message.completedAt ?? message.createdAt,
-        inputTokens,
-        ...(typeof outputTokens === "number" && Number.isFinite(outputTokens)
-          ? { outputTokens }
-          : {}),
-        ...(typeof cachedTokens === "number" && Number.isFinite(cachedTokens)
-          ? { cachedTokens }
-          : {}),
-        ...(typeof estimatedTokens === "number" && Number.isFinite(estimatedTokens)
-          ? { estimatedTokens }
-          : {}),
-        ...(typeof generationMs === "number" && Number.isFinite(generationMs)
-          ? { generationMs }
-          : {}),
-      });
-    }
-  }
-  return recent.reverse();
-}
-
-function snapshotPreservesMessage(
-  current: MessageShape,
-  candidate: MessageShape,
-  allowCompletedTurnReplacement: boolean,
-): boolean {
-  if (sameMessageShape(current, candidate)) return true;
-  if (
-    allowCompletedTurnReplacement
-    && current.role === "assistant"
-    && candidate.role === current.role
-    && (candidate.kind ?? "") === (current.kind ?? "")
-    && !!current.turnId
-    && candidate.turnId === current.turnId
-  ) {
-    return true;
-  }
-  return (
-    current.role === "assistant"
-    && current.isStreaming === true
-    && candidate.role === current.role
-    && (candidate.kind ?? "") === (current.kind ?? "")
-    && (!current.turnId || !candidate.turnId || candidate.turnId === current.turnId)
-    && candidate.content.startsWith(current.content)
-  );
-}
-
-function durableMessageShape(message: UIMessage): MessageShape | null {
-  if (message.kind === "trace") return null;
-  if (message.role !== "user" && message.role !== "assistant") return null;
-  if (message.role === "assistant" && !message.content.trim() && !message.media?.length) {
-    return null;
-  }
-  return {
-    role: message.role,
-    kind: message.kind,
-    content: message.content,
-    isStreaming: message.isStreaming,
-    turnId: message.turnId,
-  };
-}
-
-function durableMessageShapes(messages: UIMessage[]): MessageShape[] {
-  return messages
-    .map(durableMessageShape)
-    .filter((message): message is MessageShape => message !== null);
-}
-
-function preservesMessageShapes(
-  expected: MessageShape[],
-  candidates: MessageShape[],
-  allowCompletedTurnReplacement: boolean,
-): boolean {
-  let cursor = 0;
-  let previousCandidate: MessageShape | null = null;
-  for (const message of expected) {
-    if (
-      allowCompletedTurnReplacement
-      && previousCandidate?.role === "assistant"
-      && message.role === "assistant"
-      && !!message.turnId
-      && message.turnId === previousCandidate.turnId
-    ) {
-      // A delayed websocket delta can briefly create a second bubble after an
-      // HTTP completion snapshot. The completed replay is authoritative for
-      // that turn, so both local fragments may map to its single assistant row.
-      continue;
-    }
-    let found = false;
-    while (cursor < candidates.length) {
-      const candidate = candidates[cursor];
-      cursor += 1;
-      if (snapshotPreservesMessage(message, candidate, allowCompletedTurnReplacement)) {
-        found = true;
-        previousCandidate = candidate;
-        break;
-      }
-    }
-    if (!found) return false;
-  }
-  return true;
-}
-
-function preservesDurableMessages(
-  current: UIMessage[],
-  snapshot: UIMessage[],
-  allowCompletedTurnReplacement = false,
-): boolean {
-  // Canonical history refreshes can race with live websocket messages after fork/send.
-  // Never accept a refreshed snapshot that drops a user/assistant message already shown.
-  const expected = durableMessageShapes(current);
-  if (expected.length === 0) return true;
-  return preservesMessageShapes(
-    expected,
-    durableMessageShapes(snapshot),
-    allowCompletedTurnReplacement,
-  );
-}
-
-function resetDropsPostRequestDurableTail(
-  baseline: MessageShape[],
-  current: UIMessage[],
-  snapshot: UIMessage[],
-): boolean {
-  const currentDurable = durableMessageShapes(current);
-  let stablePrefixLength = 0;
-  while (
-    stablePrefixLength < baseline.length
-    && stablePrefixLength < currentDurable.length
-    && sameMessageShape(baseline[stablePrefixLength], currentDurable[stablePrefixLength])
-  ) {
-    stablePrefixLength += 1;
-  }
-  const postRequestTail = currentDurable.slice(stablePrefixLength);
-  if (postRequestTail.length === 0) return false;
-  return !preservesMessageShapes(
-    postRequestTail,
-    durableMessageShapes(snapshot),
-    true,
-  );
-}
-
-function isStaleThreadSnapshot(
-  current: UIMessage[],
-  snapshot: UIMessage[],
-  allowCompletedTurnReplacement = false,
-): boolean {
-  if (current.length === 0) return false;
-  if (snapshot.length === 0) return true;
-  if (!preservesDurableMessages(current, snapshot, allowCompletedTurnReplacement)) return true;
-  if (snapshot.length >= current.length) return false;
-  if (allowCompletedTurnReplacement) return false;
-  return snapshot.every((message, index) => sameMessageShape(current[index], message));
-}
-
-function latestActiveTurnId(messages: UIMessage[], runStartedAt: number | null): string | null {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index];
-    if (message.isStreaming && message.turnId) return message.turnId;
-  }
-  if (runStartedAt === null) return null;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index];
-    if (
-      message.role !== "user"
-      && message.turnId
-      && message.createdAt >= runStartedAt * 1000
-    ) return message.turnId;
-  }
-  return null;
+export function preloadThreadShellSubtrees(): Promise<unknown> {
+  return Promise.all([
+    LazyThreadConversationViewport.preload(),
+    SubagentTasksHost.preload(),
+    SubagentTaskDock.preload(),
+    SessionInfoPopover.preload(),
+    PromptNavigator.preload(),
+    RecoveryNotice.preload(),
+    StreamErrorNotice.preload(),
+    SandboxNotice.preload(),
+    preloadContextInspector(),
+    preloadGoalIsland(),
+    preloadThreadPreviewPane(),
+  ]);
 }
 
 function hasInlineDeliveryError(
@@ -339,71 +115,28 @@ function hasInlineDeliveryError(
   ));
 }
 
-function completedAssistantTurnIds(messages: UIMessage[]): string[] {
-  return Array.from(new Set(
-    messages
-      .filter((message) => message.role === "assistant" && !!message.turnId)
-      .map((message) => message.turnId as string),
-  ));
-}
+const EMPTY_SESSIONS: ChatSummary[] = [];
+const EMPTY_TEMPORARY_CHAT_IDS: readonly string[] = [];
+const EMPTY_TITLE_OVERRIDES: Record<string, string> = {};
+const EMPTY_SKILLS: SkillSummary[] = [];
+const NOOP = () => {};
 
-function canonicalRunSnapshot(
-  messages: UIMessage[],
-  hasPendingToolCalls: boolean,
-  activeTurnId: string | null,
-): CanonicalRunSnapshot {
-  return {
-    observedTurnIds: Array.from(new Set(
-      messages
-        .filter((message) => message.role === "user" && !!message.turnId)
-        .map((message) => message.turnId as string),
-    )),
-    hasPendingToolCalls,
-    activeTurnId,
-  };
-}
-
-const FILE_PREVIEW_DEFAULT_WIDTH = 544;
-const FILE_PREVIEW_MIN_WIDTH = 360;
-const FILE_PREVIEW_MAX_WIDTH = 860;
-const FILE_PREVIEW_MIN_MAIN_WIDTH = 420;
-const FILE_PREVIEW_CLOSE_ANIMATION_MS = 320;
-
-type FilePreviewAvailabilityCacheEntry = {
-  available?: boolean;
-  promise: Promise<boolean>;
-  revision: number;
-};
-
-function clampFilePreviewWidth(width: number, maxWidth: number): number {
-  return Math.min(Math.max(width, FILE_PREVIEW_MIN_WIDTH), maxWidth);
-}
-
-function maxFilePreviewWidth(containerWidth: number): number {
-  return Math.max(
-    FILE_PREVIEW_MIN_WIDTH,
-    Math.min(FILE_PREVIEW_MAX_WIDTH, containerWidth - FILE_PREVIEW_MIN_MAIN_WIDTH),
-  );
-}
-
-interface ThreadShellProps {
+interface ThreadShellProps extends FirstMessageOptions {
   session: ChatSummary | null;
-  sessions?: ChatSummary[];
+  openingHistoryKey?: string | null;
+  searchTarget?: SearchMessageTarget;
+  sessions?: readonly ChatSummary[];
+  titleOverrides?: Record<string, string>;
   title: string;
   temporary?: boolean;
+  temporaryReadOnly?: boolean;
   temporaryChatIds?: readonly string[];
+  messageCache?: ThreadMessageCache;
+  filePreviewStore?: FilePreviewStore;
+  draftStore?: ComposerDraftStore;
   temporaryChatEnabled?: boolean;
   onTemporaryChatEnabledChange?: (enabled: boolean) => void;
   onToggleSidebar: () => void;
-  onGoHome?: () => void;
-  onNewChat?: () => void;
-  onCreateChat?: (
-    workspaceScope?: WorkspaceScopePayload | null,
-    initialMessage?: string,
-    modelPreset?: string | null,
-  ) => Promise<string | null>;
-  pendingFirstMessage?: PendingFirstMessage & { id: string; chatId: string } | null;
-  onPendingFirstMessageConsumed?: (id: string) => void;
   onForkChat?: (sourceChatId: string, beforeUserIndex: number) => Promise<string | null>;
   onTurnEnd?: () => void;
   theme?: "light" | "dark";
@@ -412,200 +145,61 @@ interface ThreadShellProps {
   hideSidebarToggle?: boolean;
   hideThemeButton?: boolean;
   hideHeaderTitle?: boolean;
-  inlineHandle?: boolean;
   hideHeader?: boolean;
   headerActions?: ReactNode;
   headerPortalTarget?: HTMLElement | null;
+  actionsPortalTarget?: HTMLElement | null;
+  goalPortalTarget?: HTMLElement | null;
   headerActive?: boolean;
   composerPortalTarget?: HTMLElement | null;
+  composerTargetControl?: ReactNode;
+  navigationFrame?: HTMLElement | null;
   composerActive?: boolean;
+  onNavigationFocus?: () => void;
+  multiplePanes?: boolean;
   composerInputAriaLabel?: string;
   emptyComposerVariant?: "hero" | "thread";
+  heroBelowComposer?: ReactNode;
+  heroScrollToTopSignal?: number;
   workspaceScope?: WorkspaceScopePayload | null;
   workspaceDefaultScope?: WorkspaceScopePayload | null;
   workspaceControls?: WorkspacesPayload["controls"] | null;
   workspaceScopeDisabled?: boolean;
+  pendingWorkspaceScope?: WorkspaceScopePayload;
   workspaceError?: string | null;
   onWorkspaceScopeChange?: (scope: WorkspaceScopePayload) => void;
   settingsSnapshot?: SettingsPayload | null;
+  settingsLoading?: boolean;
   onOpenModelSettings?: () => void;
+  onInspectImagePreset?: (name: string) => void;
+  onOpenSandboxSettings?: (target: "sandbox" | "sandbox-launcher") => void;
+  onOpenSubagentChat?: (
+    sessionKey: string,
+    initialMessage?: SubagentHandoffMessage,
+    beforeNavigate?: () => void,
+  ) => Promise<void> | void;
+  onSelectSession?: (sessionKey: string) => void;
   skills?: SkillSummary[];
 }
 
-const HERO_GREETING_KEYS = [
-  "thread.empty.greetings.workOn",
-  "thread.empty.greetings.start",
-  "thread.empty.greetings.build",
-  "thread.empty.greetings.tackle",
-] as const;
-
-function HeroGreeting({ text }: { text: string }) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const headingRef = useRef<HTMLHeadingElement>(null);
-
-  useLayoutEffect(() => {
-    const container = containerRef.current;
-    const heading = headingRef.current;
-    if (!container || !heading) return;
-
-    const fitToWidth = () => {
-      heading.style.removeProperty("font-size");
-      const availableWidth = container.clientWidth;
-      if (availableWidth <= 0) return;
-
-      const naturalWidth = heading.scrollWidth;
-      const maximumFontSize = Number.parseFloat(window.getComputedStyle(heading).fontSize);
-      if (
-        naturalWidth <= availableWidth
-        || !Number.isFinite(maximumFontSize)
-        || maximumFontSize <= 0
-      ) {
-        return;
-      }
-
-      const fittedFontSize = Math.max(
-        12,
-        Math.floor(maximumFontSize * ((availableWidth - 2) / naturalWidth) * 100) / 100,
-      );
-      heading.style.fontSize = `${fittedFontSize}px`;
-    };
-
-    fitToWidth();
-
-    let lastObservedWidth = container.clientWidth;
-    const resizeObserver = typeof ResizeObserver === "undefined"
-      ? null
-      : new ResizeObserver(([entry]) => {
-          const nextWidth = entry?.contentRect.width ?? container.clientWidth;
-          if (nextWidth === lastObservedWidth) return;
-          lastObservedWidth = nextWidth;
-          fitToWidth();
-        });
-    resizeObserver?.observe(container);
-    window.addEventListener("resize", fitToWidth);
-
-    let cancelled = false;
-    void document.fonts?.ready.then(() => {
-      if (!cancelled) fitToWidth();
-    });
-
-    return () => {
-      cancelled = true;
-      resizeObserver?.disconnect();
-      window.removeEventListener("resize", fitToWidth);
-    };
-  }, [text]);
-
-  return (
-    <div ref={containerRef} className="min-w-0 w-full max-w-[44rem]">
-      <h1
-        ref={headingRef}
-        data-testid="hero-greeting"
-        className="select-none whitespace-nowrap text-[34px] font-normal leading-[1.08] tracking-normal text-foreground sm:text-[48px] sm:leading-tight"
-      >
-        {text}
-      </h1>
-    </div>
-  );
+export function ThreadShell(props: ThreadShellProps) {
+  const notify = useToast();
+  return <ToastProvider scopeKey={props.session?.key ?? props.openingHistoryKey ?? null}><ThreadShellContent {...props} notify={notify} /></ToastProvider>;
 }
 
-function randomHeroGreetingKey(): (typeof HERO_GREETING_KEYS)[number] {
-  const index = Math.floor(Math.random() * HERO_GREETING_KEYS.length);
-  return HERO_GREETING_KEYS[index] ?? HERO_GREETING_KEYS[0];
-}
-
-interface PendingFirstMessage {
-  content: string;
-  images?: SendAttachment[];
-  options?: SendOptions;
-}
-
-interface InstalledSettingItemsOptions<Payload, Item> {
-  getToken: () => string;
-  eventName: string;
-  fetchPayload: (token: string) => Promise<Payload>;
-  isPayload: (value: unknown) => value is Payload;
-  selectItems: (payload: Payload) => Item[];
-}
-
-function useInstalledSettingItems<Payload, Item>({
-  getToken,
-  eventName,
-  fetchPayload,
-  isPayload,
-  selectItems,
-}: InstalledSettingItemsOptions<Payload, Item>): Item[] {
-  const [items, setItems] = useState<Item[]>([]);
-
-  useEffect(() => {
-    let cancelled = false;
-    let refreshQueued = false;
-    let refreshAfterFlight = false;
-    let refreshing = false;
-    let payloadVersion = 0;
-    const refresh = async (): Promise<void> => {
-      if (refreshing) return;
-      refreshing = true;
-      const version = payloadVersion;
-      try {
-        const payload = await fetchPayload(getToken());
-        if (!cancelled && version === payloadVersion) {
-          setItems(selectItems(payload));
-        }
-      } catch {
-        // Keep the last successful catalog during transient refresh failures.
-      } finally {
-        refreshing = false;
-        if (refreshAfterFlight && !cancelled) {
-          refreshAfterFlight = false;
-          void refresh();
-        }
-      }
-    };
-    const queueRefresh = () => {
-      if (document.visibilityState === "hidden" || refreshQueued) return;
-      refreshQueued = true;
-      queueMicrotask(() => {
-        refreshQueued = false;
-        if (!cancelled) void refresh();
-      });
-    };
-    void refresh();
-
-    const refreshOnChanged = (event: Event) => {
-      const payload = (event as CustomEvent<unknown>).detail;
-      if (isPayload(payload)) {
-        payloadVersion += 1;
-        setItems(selectItems(payload));
-        return;
-      }
-      if (refreshing) {
-        refreshAfterFlight = true;
-        return;
-      }
-      queueRefresh();
-    };
-
-    window.addEventListener("focus", queueRefresh);
-    document.addEventListener("visibilitychange", queueRefresh);
-    window.addEventListener(eventName, refreshOnChanged);
-    return () => {
-      cancelled = true;
-      window.removeEventListener("focus", queueRefresh);
-      document.removeEventListener("visibilitychange", queueRefresh);
-      window.removeEventListener(eventName, refreshOnChanged);
-    };
-  }, [eventName, fetchPayload, getToken, isPayload, selectItems]);
-
-  return items;
-}
-
-export function ThreadShell({
+function ThreadShellContent({
   session,
-  sessions = [],
+  openingHistoryKey = null,
+  searchTarget,
+  sessions = EMPTY_SESSIONS,
+  titleOverrides = EMPTY_TITLE_OVERRIDES,
   title,
   temporary = false,
-  temporaryChatIds = [],
+  temporaryReadOnly = false,
+  temporaryChatIds = EMPTY_TEMPORARY_CHAT_IDS,
+  messageCache,
+  filePreviewStore,
+  draftStore,
   temporaryChatEnabled = false,
   onTemporaryChatEnabledChange,
   onToggleSidebar,
@@ -615,1064 +209,422 @@ export function ThreadShell({
   onForkChat,
   onTurnEnd,
   theme = "light",
-  onToggleTheme = () => {},
+  onToggleTheme = NOOP,
   hideSidebarToggleForHostChrome = false,
   hideSidebarToggle = false,
   hideThemeButton = false,
   hideHeaderTitle = false,
-  inlineHandle = false,
   hideHeader = false,
   headerActions,
   headerPortalTarget,
+  actionsPortalTarget,
+  goalPortalTarget,
   headerActive = true,
   composerPortalTarget,
+  composerTargetControl,
+  navigationFrame,
   composerActive = true,
+  onNavigationFocus,
+  multiplePanes = false,
   composerInputAriaLabel,
   emptyComposerVariant = "hero",
+  heroBelowComposer,
+  heroScrollToTopSignal,
   workspaceScope = null,
   workspaceDefaultScope = null,
   workspaceControls = null,
   workspaceScopeDisabled = false,
+  pendingWorkspaceScope,
   workspaceError = null,
   onWorkspaceScopeChange,
   settingsSnapshot = null,
+  settingsLoading = false,
   onOpenModelSettings,
-  skills = [],
-}: ThreadShellProps) {
-  const { t } = useTranslation();
+  onInspectImagePreset,
+  onOpenSandboxSettings,
+  onOpenSubagentChat,
+  onSelectSession,
+  skills = EMPTY_SKILLS,
+  notify,
+}: ThreadShellProps & { notify: ReturnType<typeof useToast> }) {
+  const { t, i18n } = useTranslation();
   const chatId = session?.chatId ?? null;
-  const historyKey = temporary ? null : session?.key ?? null;
+  const historyKey = temporary ? null : session?.key ?? openingHistoryKey;
+  const channelSession = session?.kind === "channel";
+  const previewSessionKey = channelSession ? null : session?.key ?? null;
   const mentionSessions = useMemo(
-    () => sessions.filter((candidate) => candidate.key !== historyKey),
-    [historyKey, sessions],
+    () => sessions.filter((candidate) => candidate.key !== historyKey).map((candidate) => {
+      const renamedTitle = titleOverrides[candidate.key]?.trim();
+      return renamedTitle ? { ...candidate, title: renamedTitle } : candidate;
+    }),
+    [historyKey, sessions, titleOverrides],
   );
+  const { client, ingressLimits, modelName, token, getToken, webuiCapabilities } = useClient();
+  const { status: connectionStatus, disconnected: connectionOffline } = useGatewayOfflineState(client);
+  const online = connectionStatus === "open";
   const {
-    messages: historical,
-    loading,
-    error: historyError,
-    loadingOlder,
-    loadOlder,
-    hasMoreBefore,
-    userMessageOffset,
-    hasPendingToolCalls,
-    completedTurnIds,
-    continuity: historyContinuity,
-    lineage: historyLineage,
-    activeTurnId: historyActiveTurnId,
-    refresh: refreshHistory,
-    version: historyVersion,
-    forkBoundaryMessageCount,
-  } = useSessionHistory(historyKey);
-  const { client, getToken, ingressLimits, modelName, token } = useClient();
-  const pickWorkspaceFolder = useCallback(async (): Promise<string | null> => {
-    const response = await client.requestMutation<{ path: unknown }>(
-      "workspace.pick_folder",
-      {},
-      300_000,
-    );
-    return typeof response.path === "string" ? response.path : null;
-  }, [client]);
-  const [fallbackModelName, setFallbackModelName] = useState<string | null>(null);
-  const [booting, setBooting] = useState(false);
-  const [slashCommands, setSlashCommands] = useState<SlashCommand[]>([]);
-  const cliApps = useInstalledSettingItems({
-    getToken,
-    eventName: CLI_APPS_CHANGED_EVENT,
-    fetchPayload: fetchInstalledCliApps,
-    isPayload: isCliAppsPayload,
-    selectItems: installedCliAppsFromPayload,
+    favoriteWorkspaceProject, resolveWorkspaceProject, loadWorkspaceProjects,
+    browseWorkspaceDirectories, inspectAttachment,
+  } = useThreadWorkspace(chatId, channelSession, workspaceScope);
+  const { requestMentionCatalogs, cliApps, toolsCatalog, mcpPresets } = useThreadMentionCatalogs();
+  const sandboxNotice = useSandboxNotice(client, chatId, webuiCapabilities.includes("webui.sandbox-settings.v1"));
+  const pane = useThreadPane({ previewSessionKey, chatId, temporary, filePreviewStore, multiplePanes, headerActive });
+  const {
+    shellRef, setSidebarHost, contextSidebarHost, sidebarOpen,
+    contextSidebarOpen, handleContextSidebarOpenChange, subagentDismissToken, handleSubagentSidebarOpenChange,
+    previewOpen, fileActions, openFilePreview, handleOpenFilePreview, submittedViewportTurn, setSubmittedViewportTurn,
+  } = pane;
+  const { composerMount, inlineComposerHost, setComposerSurface, alignSidebar } = useThreadPaneLayout({
+    composerPortalTarget, composerActive, multiplePanes, sidebarOpen, contextSidebarHost,
   });
-  const mcpPresets = useInstalledSettingItems({
-    getToken,
-    eventName: MCP_PRESETS_CHANGED_EVENT,
-    fetchPayload: fetchMcpPresets,
-    isPayload: isMcpPresetsPayload,
-    selectItems: installedMcpPresetsFromPayload,
-  });
-  const [settings, setSettings] = useState<SettingsPayload | null>(settingsSnapshot);
-  const [heroGreetingKey, setHeroGreetingKey] = useState(randomHeroGreetingKey);
-  const [submittedViewportTurnId, setSubmittedViewportTurnId] = useState<string | null>(null);
-  const [filePreviewPath, setFilePreviewPath] = useState<string | null>(null);
-  const [filePreviewClosing, setFilePreviewClosing] = useState(false);
-  const [filePreviewWidth, setFilePreviewWidth] = useState(FILE_PREVIEW_DEFAULT_WIDTH);
-  const [quotedContext, setQuotedContext] = useState<string | null>(null);
-  const [composerFocusSignal, setComposerFocusSignal] = useState(0);
-  const shellRef = useRef<HTMLElement | null>(null);
-  const composerSurfaceRef = useRef<HTMLDivElement | null>(null);
-  const filePreviewWidthRef = useRef(FILE_PREVIEW_DEFAULT_WIDTH);
-  const filePreviewCloseTimerRef = useRef<number | null>(null);
-  const pendingFirstRef = useRef<PendingFirstMessage | null>(null);
-  const [pendingFirstTargetChatId, setPendingFirstTargetChatId] = useState<string | null>(null);
-  const consumedPendingFirstMessageIdRef = useRef<string | null>(null);
+  const [selectionToolbar, setSelectionToolbar] = useState<HTMLDivElement | null>(null);
+  const [conversationElement, setConversationElement] = useState<HTMLDivElement | null>(null);
+  const [subagentContext, setSubagentContext] = useState<SubagentTasksContextValue | null>(null);
   const viewportRef = useRef<ThreadViewportHandle | null>(null);
-  const activeViewportTurnByChatIdRef = useRef<Map<string, string>>(new Map());
-  const knownTemporaryChatIdsRef = useRef(new Set<string>());
-  const messageCacheRef = useRef(new ThreadMessageCache(
-    (key) => knownTemporaryChatIdsRef.current.has(key),
-  ));
-  /** Last chatId we associated with the in-memory thread (for cache-on-switch). */
-  const prevChatIdForCacheRef = useRef<string | null>(null);
-  /** Skip one message-cache write right after chatId changes (messages may not match yet). */
-  const skipLayoutCacheRef = useRef(false);
-  const pendingCanonicalHydrateRef = useRef<Map<string, PendingCanonicalHydrate>>(new Map());
-  const pendingCanonicalCommitRef = useRef<Map<string, PendingCanonicalCommit>>(new Map());
-  const pendingHistoryLineageCommitRef = useRef<Map<string, PendingHistoryLineageCommit>>(
-    new Map(),
-  );
-  const completedCanonicalHydrateVersionRef = useRef<Map<string, number>>(new Map());
-  const committedHistoryLineageRef = useRef<Map<string, number>>(new Map());
-  const sessionKeyByChatIdRef = useRef<Map<string, string>>(new Map());
-  const traceDetailRequestsRef = useRef<Map<string, Promise<void>>>(new Map());
-  const activeHistoryKeyRef = useRef(historyKey);
-  activeHistoryKeyRef.current = historyKey;
-  const currentUiMessagesRef = useRef<UIMessage[] | null>(null);
-  const uiRevisionRef = useRef(0);
-  const showTemporaryChatControl =
-    !hideHeader && !session && !loading && !!onTemporaryChatEnabledChange;
+  const anchorMessageEdit = useCallback((messageId: string) => {
+    viewportRef.current?.cancelAutoScroll();
+    viewportRef.current?.jumpToUserPrompt(messageId);
+  }, []);
 
-  const initial = useMemo(() => {
-    if (!chatId) return historical;
-    return messageCacheRef.current.get(chatId) ?? historical;
-  }, [chatId, historical]);
-  const handleTurnEnd = useCallback(() => {
-    if (chatId) activeViewportTurnByChatIdRef.current.delete(chatId);
-    setSubmittedViewportTurnId(null);
-    setFallbackModelName(null);
-    onTurnEnd?.();
-  }, [chatId, onTurnEnd]);
+  const waitingForSession = !!openingHistoryKey && !session;
+  const thread = useThreadSession({
+    chatId, historyKey, openingHistoryKey, waitingForSession, temporary, temporaryChatIds,
+    messageCache, searchTarget, onTurnEnd, onForkChat, setSubmittedViewportTurn,
+  });
+  const { stream, turnActive, currentRunStartedAt, viewportTurnId, handleForkFromMessage } = thread;
+  const { displayMessages, initialHistoryLoading, promptNavigation, sessionCommands, loadTraceDetails } = thread.history;
   const {
     messages,
+    messagesKey,
     messagesReady,
-    isStreaming,
-    runStartedAt,
+    stopPending,
     retryStatus,
     goalState,
     recoveryState,
     continueRecovery,
     dismissRecovery,
-    send,
     transcribeAudio,
     stop,
-    reconcileTurnComplete,
-    setMessages,
+    history: {
+      loading,
+      error: historyError,
+      loadingOlder,
+      olderError,
+      hasMoreBefore,
+      userMessageOffset,
+      activeTurnId: historyActiveTurnId,
+      version: historyVersion,
+      forkBoundaryMessageCount,
+    },
+    refreshHistory,
+    loadOlder,
     streamError,
     dismissStreamError,
-  } = useNanobotStream(chatId, initial, hasPendingToolCalls, handleTurnEnd);
-
-  const loadTraceDetails = useCallback(async (refs: string[]) => {
-    const requestKey = historyKey;
-    if (!requestKey) return;
-    const requests: Promise<void>[] = [];
-    for (const ref of refs) {
-      const requestId = `${requestKey}:${ref}`;
-      const existing = traceDetailRequestsRef.current.get(requestId);
-      if (existing) {
-        requests.push(existing);
-        continue;
-      }
-      const request = fetchWebuiThreadTraceDetail(getToken(), requestKey, ref)
-        .then((detail) => {
-          if (activeHistoryKeyRef.current !== requestKey) return;
-          setMessages((current) => current.map((message) => (
-            message.traceDetail?.ref === ref
-              ? {
-                  ...message,
-                  content: detail.content,
-                  traces: detail.traces,
-                  toolEvents: detail.toolEvents,
-                  traceDetail: undefined,
-                }
-              : message
-          )));
-        })
-        .catch((error: unknown) => {
-          if (activeHistoryKeyRef.current !== requestKey) return;
-          throw error;
-        })
-        .finally(() => {
-          traceDetailRequestsRef.current.delete(requestId);
-        });
-      traceDetailRequestsRef.current.set(requestId, request);
-      requests.push(request);
-    }
-    await Promise.all(requests);
-  }, [getToken, historyKey, setMessages]);
-
-  useEffect(() => () => {
-    activeHistoryKeyRef.current = null;
-  }, []);
-
-  useLayoutEffect(() => {
-    if (currentUiMessagesRef.current === messages) return;
-    currentUiMessagesRef.current = messages;
-    uiRevisionRef.current += 1;
-    if (!chatId) return;
-    const lineageCommit = pendingHistoryLineageCommitRef.current.get(chatId);
-    if (!lineageCommit) return;
-    pendingHistoryLineageCommitRef.current.delete(chatId);
-    if (lineageCommit.messages === messages) {
-      committedHistoryLineageRef.current.set(chatId, lineageCommit.lineage);
-    }
-  }, [chatId, messages]);
-
+  } = stream;
+  const showTemporaryChatControl =
+    !hideHeader && !session && !loading && !!onTemporaryChatEnabledChange;
+  const hasAppMentions = displayMessages.some((message) => message.cliApps?.length || message.mcpPresets?.length);
   useEffect(() => {
-    if (chatId && historyKey) sessionKeyByChatIdRef.current.set(chatId, historyKey);
-  }, [chatId, historyKey]);
+    if (hasAppMentions) requestMentionCatalogs();
+  }, [hasAppMentions, requestMentionCatalogs]);
+  const { composerContextUsage, composerRoundUsage, contextGraphSnapshots, hasHistory } = useThreadUsage(stream);
+  const currentGoalState = session && messagesReady ? goalState : undefined;
+  const recoveryNeedsDecision = !channelSession && (recoveryState?.status === "awaiting_user"
+    || recoveryState?.status === "failed");
+  const submittedViewportTurnId = submittedViewportTurn?.chatId === chatId
+    ? submittedViewportTurn.turnId : null;
+  const resolveFilePreviewAvailability = useThreadFileAvailability({ previewSessionKey, chatId, temporary }, displayMessages.length);
 
+  const draft = useThreadDraft({ session, temporaryChatEnabled, draftStore }, thread.delivery, t);
+  const {
+    activeDraftStore, draftKey, persistDraft, quotedContext, setQuotedContext, quotedUnits,
+    handleQuoteSelection, composerFocusSignal, showThreadToastRef, restoreRevision,
+  } = draft;
+  const model = useThreadModel({
+    session, temporary, settingsSnapshot, settingsLoading, onInspectImagePreset, onOpenModelSettings,
+  }, stream, t);
+  const {
+    settings, configuredPresetNames, fallbackNotice, imageRequestError, imageInputBlocked, inspectImagePreset, modelControls,
+  } = model;
+  const failureLine = streamError?.kind === "model_request_failed" && modelFailureLine(streamError.errorKind, i18n);
+  const queueCompletedTurnIds = useThreadQueueCompletions(chatId, stream.history);
+  useThreadHistoryRefresh(chatId, historyKey, turnActive, stream);
+
+  const {
+    booting, openingMessage, landingChatId, pendingFirstTargetChatId,
+    handleWelcomeSend, cancelOpeningMessage, handleThreadSend,
+  } = useThreadDelivery({
+    channelSession, workspaceScope, notify, t,
+    onCreateChat, pendingFirstMessage, onPendingFirstMessageConsumed,
+  }, thread.delivery, draft.delivery, model.delivery);
+  const lastHeroResetRef = useRef(heroScrollToTopSignal);
   useEffect(() => {
-    filePreviewWidthRef.current = filePreviewWidth;
-  }, [filePreviewWidth]);
+    if (lastHeroResetRef.current === heroScrollToTopSignal) return;
+    lastHeroResetRef.current = heroScrollToTopSignal;
+    if (!session && booting) cancelOpeningMessage();
+  }, [booting, cancelOpeningMessage, heroScrollToTopSignal, session]);
+  const availableSlashCommands = useThreadSlashCommands(temporary, channelSession);
 
-  useEffect(() => {
-    if (filePreviewCloseTimerRef.current !== null) {
-      window.clearTimeout(filePreviewCloseTimerRef.current);
-      filePreviewCloseTimerRef.current = null;
-    }
-    setFilePreviewClosing(false);
-    setFilePreviewPath(null);
-    setQuotedContext(null);
-    setSubmittedViewportTurnId(null);
-  }, [historyKey]);
-
-  useEffect(() => {
-    const retained = new Set(temporaryChatIds);
-    for (const chatId of retained) knownTemporaryChatIdsRef.current.add(chatId);
-    for (const cachedChatId of knownTemporaryChatIdsRef.current) {
-      if (!retained.has(cachedChatId)) {
-        messageCacheRef.current.delete(cachedChatId);
-        activeViewportTurnByChatIdRef.current.delete(cachedChatId);
-        knownTemporaryChatIdsRef.current.delete(cachedChatId);
-      }
-    }
-  }, [temporaryChatIds]);
-
-  const handleQuoteSelection = useCallback((text: string) => {
-    setQuotedContext(text);
-    setComposerFocusSignal((value) => value + 1);
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      if (filePreviewCloseTimerRef.current !== null) {
-        window.clearTimeout(filePreviewCloseTimerRef.current);
-      }
-    };
-  }, []);
-
-  const displayMessages = useMemo(() => projectWebuiThreadMessages(messages), [messages]);
-  const composerContextUsage = useMemo(
-    () => latestComposerContextUsage(displayMessages),
-    [displayMessages],
-  );
-  const composerRoundUsage = useMemo(
-    () => recentComposerRoundUsage(displayMessages),
-    [displayMessages],
-  );
-  const currentGoalState = messagesReady ? goalState : undefined;
-  // Decision states freeze the interrupted turn and hand the next action to
-  // the recovery notice. ``resuming`` remains active; ``recovered`` is only
-  // historical metadata and must not suppress a later normal turn.
-  const recoveryNeedsDecision = recoveryState?.status === "awaiting_user"
-    || recoveryState?.status === "failed";
-  const currentRunStartedAt = messagesReady && !recoveryNeedsDecision ? runStartedAt : null;
-  const turnActive = messagesReady
-    && !recoveryNeedsDecision
-    && (isStreaming || currentRunStartedAt !== null);
-  const restoredViewportTurnId = useMemo(
-    () => turnActive ? latestActiveTurnId(displayMessages, currentRunStartedAt) : null,
-    [currentRunStartedAt, displayMessages, turnActive],
-  );
-  const rememberedViewportTurnId = chatId
-    ? activeViewportTurnByChatIdRef.current.get(chatId) ?? null
-    : null;
-  const canonicalRunTurnId = chatId && messagesReady && turnActive
-    ? client.getRunTurnId(chatId)
-    : null;
-  const viewportTurnId = messagesReady && turnActive
-    ? canonicalRunTurnId
-      ?? rememberedViewportTurnId
-      ?? historyActiveTurnId
-      ?? restoredViewportTurnId
-    : null;
-  const activeTurnStartedHere =
-    viewportTurnId !== null && viewportTurnId === submittedViewportTurnId;
-  useEffect(() => {
-    if (!chatId || !messagesReady || turnActive) return;
-    activeViewportTurnByChatIdRef.current.delete(chatId);
-    setSubmittedViewportTurnId((current) =>
-      current === rememberedViewportTurnId ? null : current,
-    );
-  }, [chatId, messagesReady, rememberedViewportTurnId, turnActive]);
-  const filePreviewAvailabilityCache = useMemo(
-    () => new Map<string, FilePreviewAvailabilityCacheEntry>(),
-    [historyKey],
-  );
-  const filePreviewAvailabilityRevision = displayMessages.length;
-  const resolveFilePreviewAvailability = useCallback((path: string) => {
-    if (!historyKey) return Promise.resolve(false);
-    const cached = filePreviewAvailabilityCache.get(path);
-    if (
-      cached
-      && (cached.available !== false || cached.revision === filePreviewAvailabilityRevision)
-    ) {
-      return cached.promise;
-    }
-    const pending = fetchFilePreviewAvailability(getToken(), historyKey, path).catch(
-      (error: unknown) => {
-        if (error instanceof ApiError) {
-          if (error.status === 404 && /API route not found/i.test(error.message)) {
-            return true;
-          }
-          if ([400, 403, 404, 415].includes(error.status)) return false;
-        }
-        return false;
-      },
-    );
-    const entry: FilePreviewAvailabilityCacheEntry = {
-      promise: pending,
-      revision: filePreviewAvailabilityRevision,
-    };
-    filePreviewAvailabilityCache.set(path, entry);
-    void pending.then((available) => {
-      if (filePreviewAvailabilityCache.get(path) === entry) {
-        entry.available = available;
-      }
-    });
-    return pending;
-  }, [
-    filePreviewAvailabilityCache,
-    filePreviewAvailabilityRevision,
-    getToken,
-    historyKey,
-  ]);
-
-  const showHeroComposer = displayMessages.length === 0 && !loading;
+  const opening = !session && !openingHistoryKey && openingMessage?.draftKey === draftKey;
+  const landingChat = !!chatId && chatId === landingChatId;
+  const firstPrompt = opening || landingChat ? openingMessage?.prompt : undefined;
+  const viewportMessages = useMemo(() => firstPrompt ? [firstPrompt] : displayMessages, [firstPrompt, displayMessages]);
+  const initialHistoryFailed = Boolean((session || openingHistoryKey) && historyError && viewportMessages.length === 0 && !initialHistoryLoading);
+  // During a navigation snapshot the stream can still contain the previous topic's messages.
+  const showHeroComposer = !session && !openingHistoryKey
+    ? !firstPrompt
+    : viewportMessages.length === 0 && !initialHistoryLoading && !initialHistoryFailed;
   const composerVariant = showHeroComposer ? emptyComposerVariant : "thread";
-  const wasShowingHeroComposerRef = useRef(showHeroComposer);
-  const sessionModelPreset = session?.modelPreset?.trim() || null;
-  const [localModelPreset, setLocalModelPreset] = useState<string | null>(null);
-  useEffect(() => {
-    setLocalModelPreset(null);
-  }, [session?.key, sessionModelPreset]);
-  const configuredPresetNames = useMemo(
-    () => new Set(settings?.model_presets.map((preset) => preset.name) ?? []),
-    [settings],
+  const projectLocked = !session ? booting : session.projectLocked !== false
+    || pendingFirstTargetChatId === chatId || pendingFirstMessage?.chatId === chatId
+    || (messagesReady && messages.some(row => row.role === "user" && row.deliveryStatus !== "failed"));
+
+  const subagentInputKey = useMemo(
+    () => latestSubagentInputKey(displayMessages),
+    [displayMessages],
   );
-  const activeModelPreset = (
-    (localModelPreset && (!settings || configuredPresetNames.has(localModelPreset))
-      ? localModelPreset
-      : null)
-    || (sessionModelPreset && (!settings || configuredPresetNames.has(sessionModelPreset))
-      ? sessionModelPreset
-      : null)
-    || settings?.agent.model_preset
-    || "default"
-  );
-  const handleModelPresetChange = useCallback((name: string) => {
-    setLocalModelPreset(name);
-    if (chatId) {
-      void client.sendSystemCommand(chatId, `/model ${name}`).catch(() => {});
+  const handleRevealQuote = useCallback((item: DraftQuote) => {
+    viewportRef.current?.cancelAutoScroll();
+    if (!shellRef.current || !revealQuote(shellRef.current, item)) {
+      showThreadToastRef.current?.({ tone: "info", message: t("message.quoteUnavailable") });
     }
-  }, [chatId, client]);
-  const modelPresetOptions = useMemo(
-    () => modelPresetOptionsFromSettings(settings),
-    [settings],
-  );
-  const availableSlashCommands = useMemo(
-    () => temporary
-      ? slashCommands.filter(({ command }) => command === "/model" || command === "/stop")
-      : slashCommands,
-    [slashCommands, temporary],
-  );
-  const modelBadge = useMemo(
-    () => toModelBadgeInfo(modelName, settings, activeModelPreset),
-    [activeModelPreset, modelName, settings],
-  );
-  const modelBadgeLabel = modelBadge.needsSetup
-    ? t("thread.composer.chooseAI", { defaultValue: "Choose your AI" })
-    : modelBadge.label;
-  useEffect(() => {
-    if (showHeroComposer && !wasShowingHeroComposerRef.current) {
-      setHeroGreetingKey(randomHeroGreetingKey());
-    }
-    wasShowingHeroComposerRef.current = showHeroComposer;
-  }, [showHeroComposer]);
+  }, [t]);
+  const { goalElement, footerGoalElement } = useThreadGoal(chatId, historyKey, currentGoalState, online, t);
 
-  const withWorkspaceScope = useCallback(
-    (options?: SendOptions): SendOptions | undefined => {
-      if (!workspaceScope) return options;
-      return {
-        ...(options ?? {}),
-        workspaceScope,
-      };
-    },
-    [workspaceScope],
-  );
-
-  const refreshModelSettings = useCallback(async () => {
-    try {
-      setSettings(await fetchSettings(getToken()));
-    } catch {
-      if (!settingsSnapshot) setSettings(null);
-    }
-  }, [getToken, settingsSnapshot]);
-
-  useEffect(() => {
-    if (settingsSnapshot) {
-      setSettings(settingsSnapshot);
-      return;
-    }
-    void refreshModelSettings();
-  }, [refreshModelSettings, settingsSnapshot]);
-
-  useEffect(() => {
-    return client.onRuntimeModelUpdate(() => {
-      void refreshModelSettings();
-    });
-  }, [client, refreshModelSettings]);
-
-  useEffect(() => {
-    if (!chatId) {
-      setFallbackModelName(null);
-      return;
-    }
-    setFallbackModelName(null);
-    return client.onChat(chatId, (event) => {
-      if (event.event !== "turn_model_updated" || event.fallback !== true) return;
-      setFallbackModelName(event.model_name);
-    });
-  }, [chatId, client]);
-
-  useEffect(() => {
-    if (!historyKey || !chatId || loading) return;
-    const cached = messageCacheRef.current.get(chatId);
-    const pendingCanonicalHydrate = pendingCanonicalHydrateRef.current.get(chatId);
-    const hasNewCanonicalHistory = (
-      pendingCanonicalHydrate !== undefined
-      && historyVersion > pendingCanonicalHydrate.historyVersion
+  const renderSubagentComposer = useCallback(({ task, onSend, disabled }: SubagentComposerSlotProps) => {
+    const rawSubagentPreset = task.model_preset?.trim() || null;
+    const subagentModelPreset = (
+      (rawSubagentPreset && (!settings || configuredPresetNames.has(rawSubagentPreset))
+        ? rawSubagentPreset
+        : null)
+      || settings?.agent.model_preset
+      || "default"
     );
-    // When the user switches away and back, keep the local in-memory thread
-    // state (including not-yet-persisted messages) instead of replacing it with
-    // whatever the history endpoint currently knows about. Once a fresh
-    // canonical replay arrives (e.g. after ``session_updated`` refresh), prefer it
-    // so rendering converges to the same shape as a manual refresh.
-    const normalizedHistory = projectWebuiThreadMessages(historical);
-    const keepLiveMessages = (current: UIMessage[]) => projectWebuiThreadMessages(current);
-    if (hasNewCanonicalHistory && pendingCanonicalHydrate) {
-      // Transcript replay strips streaming metadata and uses persisted ids.
-      // Never adopt it while the turn is active: even if no assistant delta
-      // arrived locally yet, the next resumed delta must create/continue the
-      // live cursor rather than append to an immutable replay row.
-      if (hasPendingToolCalls) {
-        setMessages((current) => keepLiveMessages(current));
-        return;
-      }
-      const authoritativeReset = (
-        pendingCanonicalHydrate.uiLineage !== null
-        && historyLineage !== pendingCanonicalHydrate.uiLineage
-        && (
-          historyContinuity === "reset"
-          || (
-            historyContinuity === "overlap"
-            && historyLineage === pendingCanonicalHydrate.historyLineage
-          )
-        )
-      );
-      const responseUiRevision = uiRevisionRef.current;
-      const resetDropsRenderedTail = (
-        authoritativeReset
-        && responseUiRevision !== pendingCanonicalHydrate.uiRevision
-        && resetDropsPostRequestDurableTail(
-          pendingCanonicalHydrate.uiBaseline,
-          messages,
-          normalizedHistory,
-        )
-      );
-      if (
-        authoritativeReset
-          ? resetDropsRenderedTail
-          : isStaleThreadSnapshot(messages, normalizedHistory, true)
-      ) {
-        setMessages((current) => keepLiveMessages(current));
-        return;
-      }
-      const canonicalCompletedTurnIds = Array.from(new Set([
-        ...completedTurnIds,
-        ...completedAssistantTurnIds(normalizedHistory),
-      ]));
-      const canonicalSnapshot = canonicalRunSnapshot(
-        normalizedHistory,
-        hasPendingToolCalls,
-        historyActiveTurnId,
-      );
-      if (!client.canReconcileCanonicalCompletion(
-        chatId,
-        pendingCanonicalHydrate.runGeneration,
-        canonicalCompletedTurnIds,
-        canonicalSnapshot,
-      )) {
-        setMessages((current) => keepLiveMessages(current));
-        return;
-      }
-      pendingCanonicalCommitRef.current.set(chatId, {
-        canonicalSnapshot,
-        completedTurnIds: canonicalCompletedTurnIds,
-        expectedUiRevision: responseUiRevision + 1,
-        historyLineage,
-        historyVersion,
-        hydrate: pendingCanonicalHydrate,
-        messages: normalizedHistory,
-        previousMessages: messages,
-      });
-      setMessages((current) => {
-        if (current !== messages) return current;
-        if (
-          authoritativeReset
-            ? resetDropsRenderedTail
-            : isStaleThreadSnapshot(current, normalizedHistory, true)
-        ) {
-          return keepLiveMessages(current);
-        }
-        return normalizedHistory;
-      });
-      return;
-    }
-    const adoptsNormalizedHistory = cached && cached.length > 0
-      ? (
-          normalizedHistory.length > cached.length
-          && !isStaleThreadSnapshot(messages, normalizedHistory)
-        )
-      : !isStaleThreadSnapshot(messages, normalizedHistory);
-    if (adoptsNormalizedHistory) {
-      pendingHistoryLineageCommitRef.current.set(chatId, {
-        lineage: historyLineage,
-        messages: normalizedHistory,
-      });
-    }
-    setMessages((current) => {
-      if (cached && cached.length > 0) {
-        if (
-          normalizedHistory.length > cached.length
-          && !isStaleThreadSnapshot(current, normalizedHistory)
-        ) {
-          return normalizedHistory;
-        }
-        return isStaleThreadSnapshot(current, cached) ? keepLiveMessages(current) : cached;
-      }
-      return isStaleThreadSnapshot(current, normalizedHistory)
-        ? keepLiveMessages(current)
-        : normalizedHistory;
-    });
-  }, [
-    loading,
-    chatId,
-    client,
-    completedTurnIds,
-    historical,
-    historyVersion,
-    historyContinuity,
-    historyLineage,
-    historyActiveTurnId,
-    hasPendingToolCalls,
-    historyKey,
-  ]);
-
-  useLayoutEffect(() => {
-    if (!historyKey || !chatId) return;
-    const commit = pendingCanonicalCommitRef.current.get(chatId);
-    if (!commit) return;
-    if (
-      commit.historyVersion !== historyVersion
-      || commit.historyLineage !== historyLineage
-      || commit.messages !== messages
-    ) {
-      pendingCanonicalCommitRef.current.delete(chatId);
-      return;
-    }
-    if (pendingCanonicalHydrateRef.current.get(chatId) !== commit.hydrate) {
-      pendingCanonicalCommitRef.current.delete(chatId);
-      return;
-    }
-    if (uiRevisionRef.current !== commit.expectedUiRevision) {
-      pendingCanonicalCommitRef.current.delete(chatId);
-      const fallback = messageCacheRef.current.get(chatId) ?? commit.previousMessages;
-      messageCacheRef.current.set(chatId, fallback);
-      setMessages((current) => current === commit.messages ? fallback : current);
-      return;
-    }
-    if (!client.reconcileCanonicalCompletion(
-      chatId,
-      commit.hydrate.runGeneration,
-      commit.completedTurnIds,
-      commit.canonicalSnapshot,
-    )) {
-      pendingCanonicalCommitRef.current.delete(chatId);
-      const fallback = messageCacheRef.current.get(chatId) ?? commit.previousMessages;
-      messageCacheRef.current.set(chatId, fallback);
-      setMessages((current) => current === commit.messages ? fallback : current);
-      return;
-    }
-    pendingCanonicalHydrateRef.current.delete(chatId);
-    pendingCanonicalCommitRef.current.delete(chatId);
-    committedHistoryLineageRef.current.set(chatId, historyLineage);
-    completedCanonicalHydrateVersionRef.current.set(chatId, historyVersion);
-  }, [chatId, client, historyKey, historyLineage, historyVersion, messages, setMessages]);
-
-  useEffect(() => {
-    if (!historyKey || !chatId || hasPendingToolCalls) return;
-    if (completedCanonicalHydrateVersionRef.current.get(chatId) !== historyVersion) return;
-    completedCanonicalHydrateVersionRef.current.delete(chatId);
-    reconcileTurnComplete();
-  }, [chatId, hasPendingToolCalls, historyKey, historyVersion, messages, reconcileTurnComplete]);
-
-  const refreshCanonicalHistory = useCallback(() => {
-    if (!historyKey || !chatId) return;
-    pendingCanonicalHydrateRef.current.set(chatId, {
-      historyLineage,
-      historyVersion,
-      runGeneration: client.getRunGeneration(chatId),
-      uiBaseline: durableMessageShapes(currentUiMessagesRef.current ?? []),
-      uiLineage: committedHistoryLineageRef.current.get(chatId) ?? null,
-      uiRevision: uiRevisionRef.current,
-    });
-    refreshHistory();
-  }, [chatId, client, historyKey, historyLineage, historyVersion, refreshHistory]);
-
-  useEffect(() => {
-    if (!historyKey || !chatId) return;
-    return client.onSessionUpdate((updatedChatId, scope) => {
-      if (updatedChatId !== chatId) return;
-      if (scope === "metadata") return;
-      // A turn-end thread refresh can arrive while the viewport is easing the
-      // final layout change. User-driven scrolling already disables following,
-      // so keep an active programmatic follow alive across canonical hydration.
-      refreshCanonicalHistory();
-    });
-  }, [chatId, client, historyKey, refreshCanonicalHistory]);
-
-  const wasPageHiddenRef = useRef(document.visibilityState === "hidden");
-  useEffect(() => {
-    const refreshOnReturn = () => {
-      if (document.visibilityState === "hidden") {
-        wasPageHiddenRef.current = true;
-        return;
-      }
-      if (!wasPageHiddenRef.current) return;
-      wasPageHiddenRef.current = false;
-      if (!historyKey || !chatId || client.status !== "open" || loading) return;
-      if (
-        !turnActive
-        && !hasPendingToolCalls
-        && !client.hasUnsettledRun(chatId)
-        && !historyError
-      ) {
-        return;
-      }
-      refreshCanonicalHistory();
-    };
-    document.addEventListener("visibilitychange", refreshOnReturn);
-    return () => document.removeEventListener("visibilitychange", refreshOnReturn);
-  }, [
-    chatId,
-    client,
-    hasPendingToolCalls,
-    historyKey,
-    historyError,
-    loading,
-    refreshCanonicalHistory,
-    turnActive,
-  ]);
-
-  useEffect(() => {
-    let refreshOnNextOpen = client.status !== "open";
-    return client.onStatus((status) => {
-      if (status !== "open") {
-        refreshOnNextOpen = true;
-        return;
-      }
-      if (refreshOnNextOpen) refreshCanonicalHistory();
-      refreshOnNextOpen = false;
-    });
-  }, [client, refreshCanonicalHistory]);
-
-  useEffect(() => {
-    if (chatId) return;
-    setMessages(projectWebuiThreadMessages(historical));
-  }, [chatId, historical, setMessages]);
-
-  useLayoutEffect(() => {
-    if (chatId) {
-      const prev = prevChatIdForCacheRef.current;
-      if (prev && prev !== chatId) {
-        messageCacheRef.current.set(prev, displayMessages);
-        skipLayoutCacheRef.current = true;
-      }
-      prevChatIdForCacheRef.current = chatId;
-    } else {
-      if (prevChatIdForCacheRef.current) {
-        messageCacheRef.current.set(
-          prevChatIdForCacheRef.current,
-          displayMessages,
-        );
-        skipLayoutCacheRef.current = true;
-      }
-      prevChatIdForCacheRef.current = null;
-    }
-  }, [chatId, displayMessages]);
-
-  // Persist thread to in-memory cache after paint so ``useNanobotStream``'s chat switch
-  // ``useEffect`` reset has flushed; ``skipLayoutCacheRef`` drops the first run that still
-  // sees the *previous* chat's ``messages`` (avoids stale rows leaking across sessions).
-  useEffect(() => {
-    if (!chatId) {
-      return;
-    }
-    if (skipLayoutCacheRef.current) {
-      skipLayoutCacheRef.current = false;
-      return;
-    }
-    if (loading) {
-      return;
-    }
-    messageCacheRef.current.set(chatId, displayMessages);
-  }, [chatId, displayMessages, loading]);
-
-  // The landing composer queues the first message while `new_chat` is in flight.
-  // Only the chat created for that send may consume it; selecting another chat
-  // while creation is pending must not leak the message there.
-  useEffect(() => {
-    if (!chatId || pendingFirstTargetChatId !== chatId) return;
-    const pending = pendingFirstRef.current;
-    if (!pending) {
-      setPendingFirstTargetChatId(null);
-      return;
-    }
-    pendingFirstRef.current = null;
-    setPendingFirstTargetChatId(null);
-    const submitted = send(pending.content, pending.images, pending.options);
-    if (submitted && !submitted.sideChannel) {
-      activeViewportTurnByChatIdRef.current.set(chatId, submitted.turnId);
-      setSubmittedViewportTurnId(submitted.turnId);
-    }
-    setBooting(false);
-  }, [chatId, pendingFirstTargetChatId, send]);
-
-  useEffect(() => {
-    if (
-      !chatId
-      || pendingFirstMessage?.chatId !== chatId
-      || consumedPendingFirstMessageIdRef.current === pendingFirstMessage.id
-    ) return;
-    consumedPendingFirstMessageIdRef.current = pendingFirstMessage.id;
-    const submitted = send(
-      pendingFirstMessage.content,
-      pendingFirstMessage.images,
-      withWorkspaceScope(pendingFirstMessage.options),
+    const subagentBadge = toModelBadgeInfo(modelName, settings, subagentModelPreset);
+    const subagentBadgeLabel = subagentBadge.needsSetup
+      ? t("thread.composer.configureModel")
+      : subagentBadge.label;
+    const subagentImageBlocked = settings?.image_fallback_configured === false
+      && settings.model_presets.find((preset) => preset.name === subagentModelPreset)?.supports_images === false;
+    const inspectSubagentImagePreset = onInspectImagePreset
+      ? () => onInspectImagePreset(subagentModelPreset)
+      : onOpenModelSettings;
+    return (
+      <ThreadComposer
+        key={task.session_key}
+        draftKey={`subagent:${task.session_key}`}
+        draftStore={activeDraftStore}
+        onSend={onSend}
+        autoFocus={false}
+        imageInputBlocked={subagentImageBlocked}
+        onInspectImagePreset={inspectSubagentImagePreset}
+        disabled={disabled}
+        isStreaming={false}
+        modelLabel={subagentBadgeLabel}
+        modelDetail={subagentBadge.model}
+        modelPreset={subagentModelPreset}
+        modelProvider={subagentBadge.provider}
+        modelProviderLabel={subagentBadge.providerLabel}
+        modelNeedsSetup={subagentBadge.needsSetup}
+        onModelBadgeClick={subagentBadge.needsSetup ? onOpenModelSettings : undefined}
+        variant="thread"
+        narrow
+        slashCommands={availableSlashCommands}
+        onMentionSearch={requestMentionCatalogs}
+        cliApps={cliApps}
+        mcpPresets={mcpPresets}
+        sessions={mentionSessions}
+        skills={skills}
+        userShellEnabled={!channelSession}
+        onInspectAttachment={inspectAttachment}
+        onTranscribeAudio={transcribeAudio}
+        hostOnline={online}
+        connectionOffline={connectionOffline}
+        workspaceScope={session ? pendingWorkspaceScope ?? workspaceScope : workspaceScope}
+        workspaceControlsHidden={temporary}
+        workspaceDefaultScope={workspaceDefaultScope}
+        workspaceControls={workspaceControls}
+        workspaceScopeDisabled
+        workspaceProjectLocked
+        transcriptionProvider={settingsSnapshot?.transcription?.provider}
+        ingressLimits={ingressLimits}
+      />
     );
-    if (submitted && !submitted.sideChannel) {
-      activeViewportTurnByChatIdRef.current.set(chatId, submitted.turnId);
-      setSubmittedViewportTurnId(submitted.turnId);
-    }
-    onPendingFirstMessageConsumed?.(pendingFirstMessage.id);
   }, [
-    chatId,
-    onPendingFirstMessageConsumed,
-    pendingFirstMessage,
-    send,
-    withWorkspaceScope,
+    activeDraftStore,
+    availableSlashCommands,
+    channelSession,
+    cliApps,
+    configuredPresetNames,
+    connectionOffline,
+    ingressLimits,
+    inspectAttachment,
+    mcpPresets,
+    mentionSessions,
+    modelName,
+    onInspectImagePreset,
+    onOpenModelSettings,
+    online,
+    pendingWorkspaceScope,
+    requestMentionCatalogs,
+    session,
+    settings,
+    settingsSnapshot?.transcription?.provider,
+    skills,
+    t,
+    temporary,
+    transcribeAudio,
+    workspaceControls,
+    workspaceDefaultScope,
+    workspaceScope,
   ]);
 
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const commands = await listSlashCommands(getToken());
-        if (!cancelled) setSlashCommands(commands);
-      } catch {
-        if (!cancelled) setSlashCommands([]);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [getToken]);
-
-  const handleWelcomeSend = useCallback(
-    async (content: string, images?: SendAttachment[], options?: SendOptions) => {
-      if (booting) return false;
-      setBooting(true);
-      pendingFirstRef.current = { content, images, options: withWorkspaceScope(options) };
-      setPendingFirstTargetChatId(null);
-      const newId = await onCreateChat?.(workspaceScope, content, localModelPreset);
-      if (!newId) {
-        pendingFirstRef.current = null;
-        setPendingFirstTargetChatId(null);
-        setBooting(false);
-        return false;
-      }
-      if (localModelPreset) {
-        await client.sendSystemCommand(newId, `/model ${localModelPreset}`).catch(() => {});
-      }
-      setPendingFirstTargetChatId(newId);
-      return true;
-    },
-    [booting, client, localModelPreset, onCreateChat, withWorkspaceScope, workspaceScope],
+  const subagentsEnabled = !temporary && !!session?.key.startsWith("websocket:") && webuiCapabilities.includes("webui.subagents.v1");
+  const hasSubagentDockTasks = subagentsEnabled && Boolean(subagentContext?.available && subagentContext.tasks.length > 0);
+  // Assigning the first chat ID transfers the same draft. Every other switch needs a clean form.
+  const [form, setForm] = useState({ draftKey, id: 0 });
+  if (form.draftKey !== draftKey) {
+    const assigned = landingChat && openingMessage?.draftKey === form.draftKey;
+    setForm({ draftKey, id: assigned ? form.id : form.id + 1 });
+  }
+  const composer = (renderContextUsage: ComposerUsageControl | undefined) => (
+    <ShakeBox
+      trigger={restoreRevision}
+      className={composerVariant === "hero" ? "thread-composer-stack is-hero" : "thread-composer-stack"}
+    >
+      {hasSubagentDockTasks ? (
+        <Suspense fallback={null}>
+          <SubagentTaskDock inputKey={subagentInputKey} />
+        </Suspense>
+      ) : null}
+      <ThreadComposer
+        key={`${form.id}:${restoreRevision}`}
+        draftKey={draftKey}
+        draftStore={activeDraftStore}
+        persistDraft={persistDraft}
+        onSend={session ? handleThreadSend : handleWelcomeSend}
+        autoFocus={!searchTarget && composerActive && (!session || !openingHistoryKey)}
+        onNavigationFocus={onNavigationFocus}
+        imageInputBlocked={imageInputBlocked}
+        onInspectImagePreset={inspectImagePreset}
+        disabled={session ? !chatId || !!pendingWorkspaceScope || temporaryReadOnly : booting}
+        onCancelSend={(opening || (booting && !session && !openingHistoryKey)) ? cancelOpeningMessage : undefined}
+        placeholder={temporaryReadOnly ? t("temporaryChat.disconnectedPlaceholder") : undefined}
+        inputAriaLabel={composerInputAriaLabel}
+        targetPaneControl={composerTargetControl}
+        isStreaming={turnActive}
+        {...modelControls}
+        renderContextUsage={renderContextUsage}
+        variant={session || openingHistoryKey || firstPrompt ? composerVariant : "hero"}
+        withOverview={Boolean(heroBelowComposer && showHeroComposer)}
+        surfaceRef={setComposerSurface}
+        slashCommands={availableSlashCommands}
+        onMentionSearch={requestMentionCatalogs}
+        cliApps={cliApps}
+        mcpPresets={mcpPresets}
+        sessions={mentionSessions}
+        skills={skills}
+        userShellEnabled={!channelSession}
+        onInspectAttachment={inspectAttachment}
+        onTranscribeAudio={transcribeAudio}
+        goalState={currentGoalState}
+        footerGoal={footerGoalElement}
+        selectionToolbarRef={setSelectionToolbar}
+        onFavoriteWorkspaceProject={favoriteWorkspaceProject}
+        onResolveWorkspaceProject={resolveWorkspaceProject}
+        onLoadWorkspaceProjects={loadWorkspaceProjects}
+        workspacePickerLayoutAnchor={conversationElement}
+        hostOnline={online}
+        connectionOffline={connectionOffline}
+        blockSendWhileOffline={!session}
+        onBrowseWorkspaceDirectories={browseWorkspaceDirectories}
+        workspaceScope={session ? pendingWorkspaceScope ?? workspaceScope : workspaceScope}
+        workspaceControlsHidden={temporary}
+        workspaceDefaultScope={workspaceDefaultScope}
+        workspaceControls={workspaceControls}
+        workspaceScopeDisabled={workspaceScopeDisabled || channelSession}
+        workspaceProjectLocked={multiplePanes || projectLocked}
+        workspaceError={workspaceError}
+        onWorkspaceScopeChange={channelSession ? undefined : onWorkspaceScopeChange}
+        transcriptionProvider={settingsSnapshot?.transcription?.provider}
+        ingressLimits={ingressLimits}
+        quotedContext={quotedContext}
+        onQuotedContextChange={setQuotedContext}
+        onRevealQuote={handleRevealQuote}
+        {...session && {
+          activeTurnId: turnActive && chatId ? client.getRunTurnId(chatId) ?? historyActiveTurnId : null,
+          completedTurnIds: messagesReady && !recoveryNeedsDecision
+            && chatId && !client.hasUnsettledRun(chatId) ? queueCompletedTurnIds : undefined,
+          onStop: stop,
+          stopPending,
+          stopHint: channelSession ? t("thread.composer.stopSharedTurn") : undefined,
+          pendingQueueKey: temporary ? null : chatId,
+          temporaryQueueChatId: temporary ? chatId ?? undefined : undefined,
+          focusRequest: composerFocusSignal,
+        }}
+      />
+    </ShakeBox>
   );
 
-  const handleThreadSend = useCallback(
-    (content: string, images?: SendAttachment[], options?: SendOptions) => {
-      setFallbackModelName(null);
-      const submitted = send(content, images, withWorkspaceScope(options));
-      if (
-        chatId
-        && submitted
-        && !submitted.sideChannel
-        && options?.continueActiveTurn !== true
-      ) {
-        activeViewportTurnByChatIdRef.current.set(chatId, submitted.turnId);
-        setSubmittedViewportTurnId(submitted.turnId);
-      }
-    },
-    [chatId, send, withWorkspaceScope],
-  );
-
-  const handleOpenFilePreview = useCallback((path: string) => {
-    if (filePreviewCloseTimerRef.current !== null) {
-      window.clearTimeout(filePreviewCloseTimerRef.current);
-      filePreviewCloseTimerRef.current = null;
-    }
-    setFilePreviewClosing(false);
-    setFilePreviewPath(path);
-  }, []);
-
-  const handleCloseFilePreview = useCallback(() => {
-    if (!filePreviewPath || filePreviewClosing) return;
-    setFilePreviewClosing(true);
-    filePreviewCloseTimerRef.current = window.setTimeout(() => {
-      filePreviewCloseTimerRef.current = null;
-      setFilePreviewPath(null);
-      setFilePreviewClosing(false);
-    }, FILE_PREVIEW_CLOSE_ANIMATION_MS);
-  }, [filePreviewClosing, filePreviewPath]);
-
-  const handleFilePreviewResizeStart = useCallback((event: ReactPointerEvent<HTMLButtonElement>) => {
-    event.preventDefault();
-    event.stopPropagation();
-    const panel = event.currentTarget.closest<HTMLElement>("[data-file-preview-panel]");
-    const shellRect = shellRef.current?.getBoundingClientRect();
-    const rightEdge = shellRect?.right ?? window.innerWidth;
-    const maxWidth = maxFilePreviewWidth(shellRect?.width ?? window.innerWidth);
-    const originalBodyCursor = document.body.style.cursor;
-    const originalBodyUserSelect = document.body.style.userSelect;
-    const originalPanelTransition = panel?.style.transition ?? "";
-    let nextWidth = filePreviewWidthRef.current;
-    let frame: number | null = null;
-
-    document.body.style.cursor = "col-resize";
-    document.body.style.userSelect = "none";
-    if (panel) panel.style.transition = "none";
-
-    const applyWidth = (clientX: number) => {
-      nextWidth = clampFilePreviewWidth(rightEdge - clientX, maxWidth);
-      filePreviewWidthRef.current = nextWidth;
-      if (frame !== null) return;
-      frame = window.requestAnimationFrame(() => {
-        frame = null;
-        panel?.style.setProperty("--file-preview-width", `${nextWidth}px`);
-        panel?.style.setProperty("--file-preview-slot-width", `${nextWidth}px`);
-      });
-    };
-    const handlePointerMove = (moveEvent: PointerEvent) => {
-      moveEvent.preventDefault();
-      applyWidth(moveEvent.clientX);
-    };
-    const handlePointerUp = () => {
-      if (frame !== null) {
-        window.cancelAnimationFrame(frame);
-        frame = null;
-      }
-      panel?.style.setProperty("--file-preview-width", `${nextWidth}px`);
-      panel?.style.setProperty("--file-preview-slot-width", `${nextWidth}px`);
-      if (panel) panel.style.transition = originalPanelTransition;
-      setFilePreviewWidth(nextWidth);
-      document.body.style.cursor = originalBodyCursor;
-      document.body.style.userSelect = originalBodyUserSelect;
-      window.removeEventListener("pointermove", handlePointerMove);
-      window.removeEventListener("pointerup", handlePointerUp);
-      window.removeEventListener("pointercancel", handlePointerUp);
-    };
-
-    applyWidth(event.clientX);
-    window.addEventListener("pointermove", handlePointerMove);
-    window.addEventListener("pointerup", handlePointerUp);
-    window.addEventListener("pointercancel", handlePointerUp);
-  }, []);
-
-  useEffect(() => {
-    if (!filePreviewPath) return;
-    const clampToShell = () => {
-      const shellWidth = shellRef.current?.getBoundingClientRect().width ?? window.innerWidth;
-      const maxWidth = maxFilePreviewWidth(shellWidth);
-      const nextWidth = clampFilePreviewWidth(filePreviewWidthRef.current, maxWidth);
-      filePreviewWidthRef.current = nextWidth;
-      setFilePreviewWidth(nextWidth);
-    };
-    clampToShell();
-    window.addEventListener("resize", clampToShell);
-    return () => {
-      window.removeEventListener("resize", clampToShell);
-    };
-  }, [filePreviewPath]);
-
-  const handleForkFromMessage = useCallback(
-    async (beforeUserIndex: number) => {
-      if (!chatId || !onForkChat) return;
-      const forkedChatId = await onForkChat(chatId, beforeUserIndex);
-      if (!forkedChatId) return;
-      messageCacheRef.current.delete(forkedChatId);
-      pendingCanonicalHydrateRef.current.delete(forkedChatId);
-      completedCanonicalHydrateVersionRef.current.delete(forkedChatId);
-    },
-    [chatId, onForkChat],
-  );
-
-  const composer = (
+  const emptyState = opening && openingMessage.options?.createLocalTrigger ? (
+    <span role="status" className="text-xs text-muted-foreground">{t("thread.composer.placeholderOpening")}</span>
+  ) : initialHistoryLoading ? (
+    <ThreadLoadingSkeleton />
+  ) : initialHistoryFailed ? (
+    <h1 className="sr-only">{title}</h1>
+  ) : (
     <>
-      {recoveryState ? (
-        <RecoveryNotice
-          state={recoveryState}
-          onContinue={continueRecovery}
-          onDismiss={dismissRecovery}
-        />
+      <h1 className="sr-only">{session ? title : t(temporary || temporaryChatEnabled ? "temporaryChat.title" : "sidebar.newChat")}</h1>
+      {temporary || temporaryChatEnabled ? (
+        <div className="max-w-md px-5 text-center text-sm text-muted-foreground">
+          <p className="mb-1 font-medium text-foreground">{t("temporaryChat.title")}</p>
+          <p>{t("temporaryChat.retention")} {t("temporaryChat.expiration")}</p>
+          <p>{t("temporaryChat.externalEffects")}</p>
+        </div>
       ) : null}
-      {streamError && !hasInlineDeliveryError(messages, streamError) ? (
-        <StreamErrorNotice
-          error={streamError}
-          onDismiss={dismissStreamError}
-        />
-      ) : null}
-      {session ? (
-        <ThreadComposer
-          onSend={handleThreadSend}
-          disabled={!chatId}
-          inputAriaLabel={composerInputAriaLabel}
-          isStreaming={turnActive}
-          placeholder={
-            composerVariant === "hero"
-              ? t("thread.composer.placeholderHero")
-              : t("thread.composer.placeholderThread")
-          }
-          modelLabel={modelBadgeLabel}
-          modelDetail={modelBadge.model}
-          modelPreset={activeModelPreset}
-          modelPresets={modelPresetOptions}
-          onModelPresetChange={handleModelPresetChange}
-          modelProvider={modelBadge.provider}
-          modelProviderLabel={modelBadge.providerLabel}
-          modelNeedsSetup={modelBadge.needsSetup}
-          fallbackModelName={fallbackModelName}
-          onModelBadgeClick={modelBadge.needsSetup ? onOpenModelSettings : undefined}
-          onManageModels={onOpenModelSettings}
-          contextUsage={composerContextUsage}
-          recentRoundUsage={composerRoundUsage}
-          variant={composerVariant}
-          slashCommands={availableSlashCommands}
-          cliApps={cliApps}
-          mcpPresets={mcpPresets}
-          sessions={mentionSessions}
-          skills={skills}
-          onStop={stop}
-          onTranscribeAudio={transcribeAudio}
-          goalState={currentGoalState}
-          workspaceScope={workspaceScope}
-          workspaceControlsHidden={temporary}
-          workspaceDefaultScope={workspaceDefaultScope}
-          workspaceControls={workspaceControls}
-          workspaceScopeDisabled={workspaceScopeDisabled}
-          workspaceError={workspaceError}
-          onPickWorkspaceFolder={
-            workspaceControls?.can_pick_folder ? pickWorkspaceFolder : undefined
-          }
-          onWorkspaceScopeChange={onWorkspaceScopeChange}
-          pendingQueueKey={temporary ? null : chatId}
-          transcriptionProvider={settingsSnapshot?.transcription?.provider}
-          ingressLimits={ingressLimits}
-          quotedContext={quotedContext}
-          focusRequest={composerFocusSignal}
-          onQuotedContextChange={setQuotedContext}
-        />
-      ) : (
-        <ThreadComposer
-          onSend={handleWelcomeSend}
-          disabled={booting}
-          inputAriaLabel={composerInputAriaLabel}
-          isStreaming={turnActive}
-          placeholder={
-            booting
-              ? t("thread.composer.placeholderOpening")
-              : t("thread.composer.placeholderHero")
-          }
-          modelLabel={modelBadgeLabel}
-          modelDetail={modelBadge.model}
-          modelPreset={activeModelPreset}
-          modelPresets={modelPresetOptions}
-          onModelPresetChange={handleModelPresetChange}
-          modelProvider={modelBadge.provider}
-          modelProviderLabel={modelBadge.providerLabel}
-          modelNeedsSetup={modelBadge.needsSetup}
-          fallbackModelName={fallbackModelName}
-          onModelBadgeClick={modelBadge.needsSetup ? onOpenModelSettings : undefined}
-          onManageModels={onOpenModelSettings}
-          contextUsage={composerContextUsage}
-          recentRoundUsage={composerRoundUsage}
-          variant="hero"
-          slashCommands={availableSlashCommands}
-          cliApps={cliApps}
-          mcpPresets={mcpPresets}
-          sessions={mentionSessions}
-          skills={skills}
-          surfaceRef={composerSurfaceRef}
-          onTranscribeAudio={transcribeAudio}
-          goalState={currentGoalState}
-          workspaceScope={workspaceScope}
-          workspaceControlsHidden={temporary}
-          workspaceDefaultScope={workspaceDefaultScope}
-          workspaceControls={workspaceControls}
-          workspaceScopeDisabled={workspaceScopeDisabled}
-          workspaceError={workspaceError}
-          onPickWorkspaceFolder={
-            workspaceControls?.can_pick_folder ? pickWorkspaceFolder : undefined
-          }
-          onWorkspaceScopeChange={onWorkspaceScopeChange}
-          transcriptionProvider={settingsSnapshot?.transcription?.provider}
-          ingressLimits={ingressLimits}
-        />
-      )}
     </>
   );
-
-  const emptyState = loading ? (
-    <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-      {t("thread.loadingConversation")}
-    </div>
-  ) : (
-    <div className="flex w-full flex-col items-center text-center animate-in fade-in-0 slide-in-from-bottom-2 [animation-duration:220ms] motion-reduce:animate-none">
-      <HeroGreeting text={t(heroGreetingKey)} />
-    </div>
-  );
-  const sessionInfoAction = historyKey ? (
-    <SessionInfoPopover client={client} sessionKey={historyKey} token={token} title={title} />
+  const sessionInfoAction = session && historyKey && !channelSession ? (
+    <Suspense fallback={null}>
+      <SessionInfoPopover client={client} sessionKey={historyKey} token={token} />
+    </Suspense>
   ) : undefined;
-  const promptNavigatorAction = historyKey ? (
-    <PromptNavigator
-      messages={displayMessages}
-      onJumpToPrompt={(promptId) => viewportRef.current?.jumpToUserPrompt(promptId)}
+  const showPromptNavigatorTrigger = usePromptNavigatorTrigger(conversationElement);
+  const promptNavigatorAction = session && historyKey ? (
+    <Suspense fallback={null}>
+      <PromptNavigator
+        hideTrigger={!showPromptNavigatorTrigger}
+        shortcutEnabled={composerActive}
+        messages={displayMessages}
+        chatId={session.chatId}
+        getToken={getToken}
+        prompts={promptNavigation.prompts}
+        onJumpToPrompt={(promptId) => viewportRef.current?.jumpToUserPrompt(promptId)}
+        onJumpToMessage={promptNavigation.openSearch}
+      />
+    </Suspense>
+  ) : undefined;
+
+  const actionsPortaled = actionsPortalTarget !== undefined;
+  const goalPortaled = goalPortalTarget !== undefined;
+  const threadHeaderActions = (
+    <ThreadHeaderActions
+      sessionInfoAction={sessionInfoAction}
+      promptNavigatorAction={promptNavigatorAction}
+      actions={headerActions}
+      temporaryChatEnabled={temporaryChatEnabled}
+      temporaryChatDisabled={booting || turnActive}
+      onTemporaryChatEnabledChange={
+        showTemporaryChatControl ? onTemporaryChatEnabledChange : undefined
+      }
     />
-  ) : undefined;
+  );
 
-  const threadHeader = !hideHeader ? (
+  const threadHeader = !hideHeader && (!actionsPortaled || (Boolean(goalElement) && !goalPortaled)) ? (
     <ThreadHeader
+      className={previewOpen ? "h-10" : undefined}
       title={title}
+      goal={goalElement}
       onToggleSidebar={onToggleSidebar}
       theme={theme}
       onToggleTheme={onToggleTheme}
@@ -1680,96 +632,259 @@ export function ThreadShell({
       hideSidebarToggle={hideSidebarToggle}
       hideThemeButton={hideThemeButton}
       hideTitle={hideHeaderTitle}
-      actions={headerActions}
+      actions={actionsPortaled ? undefined : headerActions}
       minimal={!session && !loading}
-      promptNavigatorAction={promptNavigatorAction}
-      sessionInfoAction={sessionInfoAction}
+      promptNavigatorAction={actionsPortaled ? undefined : promptNavigatorAction}
+      sessionInfoAction={actionsPortaled ? undefined : sessionInfoAction}
       temporaryChatEnabled={temporaryChatEnabled}
       temporaryChatDisabled={booting || turnActive}
       onTemporaryChatEnabledChange={
-        showTemporaryChatControl ? onTemporaryChatEnabledChange : undefined
+        !actionsPortaled && showTemporaryChatControl ? onTemporaryChatEnabledChange : undefined
       }
     />
   ) : null;
 
+  const paneParentProvenance = useMemo(() => {
+    const resolved = resolveParentSession(
+      session,
+      session?.parentSessionKey ? sessions.find((item) => item.key === session.parentSessionKey) : null,
+    );
+    return resolved ? { ...resolved, navigable: resolved.navigable && Boolean(onSelectSession) } : null;
+  }, [onSelectSession, session, sessions]);
+
+  const waitingForHistory = initialHistoryLoading && viewportMessages.length === 0;
+  const [coldStart, setColdStart] = useState(waitingForHistory);
+  if (coldStart && !waitingForHistory) setColdStart(false);
+  useEffect(() => {
+    if (coldStart) void LazyThreadConversationViewport.preload().catch(() => {});
+  }, [coldStart]);
+  const useWelcomeViewport = coldStart || (!session && !openingHistoryKey && showHeroComposer);
+
+  const toastViewport = (
+    <ThreadToastViewport>
+      {opening && connectionOffline && (
+        <PersistentToast tone="info" message={t("thread.composer.waitingForConnection")} />
+      )}
+      {initialHistoryFailed && (
+        <PersistentToast
+          tone="error"
+          message={t("thread.history.loadFailed")}
+          detail={historyError ?? undefined}
+          action={{ label: t("common.retry"), run: refreshHistory }}
+        />
+      )}
+      {promptNavigation.operation === "search" && promptNavigation.error && (
+        <PersistentToast tone="error" message={promptNavigation.error}
+          action={promptNavigation.searchRetryable ? { label: t("common.retry"), run: promptNavigation.retry } : undefined}
+          secondaryAction={{ label: t("recovery.dismiss"), run: promptNavigation.cancel }} />
+      )}
+      {session && messagesReady && (recoveryNeedsDecision && recoveryState ? (
+        <Suspense fallback={null}>
+          <RecoveryNotice key={chatId} state={recoveryState} onContinue={continueRecovery} onDismiss={dismissRecovery}
+            onOpenSettings={onOpenModelSettings} onInspectImagePreset={inspectImagePreset} imageInputBlocked={imageInputBlocked}
+            providerLabel={recoveryState.failure_provider
+              ? providerDisplayLabel(settings?.providers ?? [], recoveryState.failure_provider)
+              : undefined} />
+        </Suspense>
+      ) : failureLine ? (
+        <PersistentToast tone="error" message={failureLine} secondaryAction={{ label: t("recovery.dismiss"), run: dismissStreamError }} />
+      ) : null)}
+      {streamError && !failureLine && !imageRequestError && !hasInlineDeliveryError(messages, streamError) ? (
+        <Suspense fallback={null}>
+          <StreamErrorNotice
+            error={streamError}
+            onDismiss={dismissStreamError}
+            onOpenSettings={onOpenModelSettings}
+          />
+        </Suspense>
+      ) : null}
+      {fallbackNotice}
+      {sandboxNotice.issue && onOpenSandboxSettings && !streamError && !recoveryNeedsDecision ? (
+        <Suspense fallback={null}>
+          <SandboxNotice issue={sandboxNotice.issue} onDismiss={sandboxNotice.dismiss}
+            backend={settingsSnapshot?.advanced.exec_sandbox_status?.supported_backend}
+            onOpenSettings={() => onOpenSandboxSettings(
+              sandboxNotice.issue === "missing" || sandboxNotice.issue === "path" ? "sandbox-launcher" : "sandbox",
+            )} />
+        </Suspense>
+      ) : null}
+    </ThreadToastViewport>
+  );
+
+  const welcomeViewport = (
+    <WelcomeThreadViewport
+      toastViewport={toastViewport}
+      emptyState={viewportMessages.length ? <ThreadLoadingSkeleton /> : emptyState}
+      composer={inlineComposerHost}
+      belowComposer={showHeroComposer && !session && !openingHistoryKey ? heroBelowComposer : undefined}
+      initialLoading={!showHeroComposer}
+      onComposerLayoutChange={alignSidebar}
+    />
+  );
+
+  const reading = !showHeroComposer || !inlineComposerHost;
   return (
-    <section ref={shellRef} className="relative flex min-h-0 flex-1 overflow-hidden">
-      <div className={cn(
-        "relative flex min-w-0 flex-1 flex-col overflow-hidden",
+    <SubagentTasksContext.Provider value={subagentsEnabled ? subagentContext : null}>
+    <section ref={setSidebarHost} data-preview-open={sidebarOpen || undefined} data-temporary-readonly={temporaryReadOnly || undefined}
+      data-thread-art={multiplePanes ? undefined : reading ? "reading" : "hero"}
+      className="thread-preview-layout relative flex min-h-0 flex-1 overflow-hidden">
+      {!multiplePanes && <ThreadThemeScene reading={reading} />}
+      <div ref={setConversationElement} data-active-thread={composerActive ? "" : undefined} className={cn(
+        "thread-conversation relative flex min-w-0 flex-1 flex-col overflow-hidden",
         headerPortalTarget === undefined && !hideHeader && "thread-workspace",
       )}>
-        {hideHeaderTitle && inlineHandle && !temporary && session?.handle ? (
+        {hideHeaderTitle && multiplePanes && !temporary && (session?.handle || paneParentProvenance) ? (
           <div
-            aria-label={`Session @${session.handle.name}`}
-            className="flex h-8 shrink-0 items-center px-3 text-[12px]"
+            aria-label={session?.handle ? `Session @${session.handle.name}` : undefined}
+            className="flex shrink-0 items-center justify-end gap-2 px-3 pt-[var(--pane-topbar-inset,0px)] text-[11px]"
           >
-            <span
-              className="shrink-0"
-            >
-              <SessionHandleLabel id={session.handle.id}>
-                @{session.handle.name}
-              </SessionHandleLabel>
-            </span>
+            {paneParentProvenance ? (
+              <button
+                type="button"
+                disabled={!paneParentProvenance.navigable}
+                onClick={paneParentProvenance.navigable ? () => onSelectSession?.(paneParentProvenance.key) : undefined}
+                className={cn(
+                  "inline-flex h-6 items-center rounded-full border border-border/60 bg-foreground/[0.03] px-2 text-[11px] text-muted-foreground",
+                  paneParentProvenance.navigable ? "transition-colors hover:bg-foreground/[0.07] hover:text-foreground" : "cursor-default",
+                )}
+              >
+                {t("thread.subagents.fromParent", { parent: paneParentProvenance.label })}
+              </button>
+            ) : null}
+            {session?.handle ? (
+              <span className="flex h-8 items-center">
+                <SessionHandleLabel id={session.handle.id}>
+                  @{session.handle.name}
+                </SessionHandleLabel>
+              </span>
+            ) : null}
           </div>
         ) : null}
         {headerPortalTarget === undefined ? threadHeader : null}
+        {conversationElement && Array.isArray(quotedContext) && <QuoteHighlights root={conversationElement} quotes={quotedContext} />}
         <FilePreviewAvailabilityProvider
-          resolve={historyKey ? resolveFilePreviewAvailability : undefined}
+          resolve={previewSessionKey ? resolveFilePreviewAvailability : undefined}
         >
-          <ThreadViewport
-            ref={viewportRef}
-            messages={displayMessages}
-            temporary={temporary}
-            isStreaming={turnActive}
-            runStartedAt={currentRunStartedAt}
-            retryStatus={retryStatus}
-            emptyState={emptyState}
-            composer={composerPortalTarget === undefined ? composer : null}
-            activeTurnId={viewportTurnId}
-            activeTurnStartedHere={activeTurnStartedHere}
-            conversationKey={historyKey}
-            conversationReady={messagesReady}
-            showScrollToBottomButton={!!session}
-            cliApps={cliApps}
-            mcpPresets={mcpPresets}
-            slashCommands={availableSlashCommands}
-            forkBoundaryMessageCount={forkBoundaryMessageCount}
-            hasMoreBefore={hasMoreBefore}
-            loadingOlder={loadingOlder}
-            userMessageOffset={userMessageOffset}
-            onLoadOlder={loadOlder}
-            traceDetailScope={historyKey}
-            onLoadTraceDetails={messagesReady ? loadTraceDetails : undefined}
-            onOpenFilePreview={historyKey ? handleOpenFilePreview : undefined}
-            onForkFromMessage={onForkChat ? handleForkFromMessage : undefined}
-            onQuoteSelection={session ? handleQuoteSelection : undefined}
-          />
+          <FileActionsProvider value={previewSessionKey ? fileActions : undefined}>
+          <McpCatalogContext.Provider value={toolsCatalog}>
+          <ExecSessionCommandsContext.Provider value={sessionCommands}>
+          <LinkPreviewProvider token={webuiCapabilities.includes("webui.link-preview.v1") ? token : undefined}>
+          <SelectionToolbarContext.Provider value={selectionToolbar}>
+          {useWelcomeViewport ? welcomeViewport : (
+            <Suspense fallback={welcomeViewport}>
+              <LazyThreadConversationViewport
+                ref={viewportRef}
+                editingChatId={chatId}
+                editingBusy={turnActive}
+                editingHistoryVersion={historyVersion}
+                editingLastMessage={displayMessages.at(-1)}
+                editingRefreshHistory={refreshHistory}
+                editingOnBegin={anchorMessageEdit}
+                editingEnabled={!!chatId && !temporary && messagesReady && historyKey === `websocket:${chatId}`}
+                toastViewport={toastViewport}
+                messages={viewportMessages}
+                messagesKey={messagesKey}
+                fromWelcome={landingChat}
+                navigation={promptNavigation}
+                navigationFrame={navigationFrame}
+                temporary={temporary || (opening && temporaryChatEnabled)}
+                isStreaming={firstPrompt ? !connectionOffline && !openingMessage?.options?.sideChannel : turnActive}
+                runStartedAt={currentRunStartedAt}
+                retryStatus={retryStatus}
+                emptyState={emptyState}
+                initialLoading={initialHistoryLoading}
+                initialError={historyError}
+                onRetryInitial={refreshHistory}
+                composer={inlineComposerHost}
+                onComposerLayoutChange={alignSidebar}
+                activeTurnId={firstPrompt?.turnId ?? viewportTurnId}
+                submittedPromptTurnId={firstPrompt?.turnId ?? submittedViewportTurnId}
+                conversationKey={historyKey}
+                conversationReady={messagesReady}
+                showScrollToBottomButton={!!session}
+                cliApps={cliApps}
+                mcpPresets={mcpPresets}
+                slashCommands={availableSlashCommands}
+                forkBoundaryMessageCount={forkBoundaryMessageCount}
+                hasMoreBefore={hasMoreBefore}
+                loadingOlder={loadingOlder}
+                olderError={olderError}
+                userMessageOffset={userMessageOffset}
+                onLoadOlder={loadOlder}
+                traceDetailScope={historyKey}
+                onLoadTraceDetails={messagesReady ? loadTraceDetails : undefined}
+                onOpenFilePreview={previewSessionKey ? openFilePreview : undefined}
+                onForkFromMessage={session && onForkChat && !channelSession ? handleForkFromMessage : undefined}
+                quotedUnits={quotedUnits}
+                onQuoteSelection={session ? handleQuoteSelection : undefined}
+              />
+            </Suspense>
+          )}
+          </SelectionToolbarContext.Provider>
+          </LinkPreviewProvider>
+          </ExecSessionCommandsContext.Provider>
+          </McpCatalogContext.Provider>
+          </FileActionsProvider>
         </FilePreviewAvailabilityProvider>
       </div>
       {headerPortalTarget && headerActive
         ? createPortal(threadHeader, headerPortalTarget)
         : null}
-      {composerPortalTarget ? createPortal(
-        <div
-          hidden={!composerActive}
-          aria-hidden={!composerActive}
-          data-testid={composerActive ? "active-pane-composer" : undefined}
-        >
-          {composer}
-        </div>,
-        composerPortalTarget,
-      ) : null}
-      {filePreviewPath && historyKey ? (
-        <FilePreviewPanel
-          sessionKey={historyKey}
-          path={filePreviewPath}
-          token={token}
-          desktopWidth={filePreviewWidth}
-          isClosing={filePreviewClosing}
-          onResizeStart={handleFilePreviewResizeStart}
-          onClose={handleCloseFilePreview}
-        />
-      ) : null}
+      {actionsPortalTarget && headerActive && !hideHeader
+        ? createPortal(threadHeaderActions, actionsPortalTarget)
+        : null}
+      {goalPortalTarget && goalElement && headerActive && !hideHeader
+        ? createPortal(goalElement, goalPortalTarget)
+        : null}
+      <ComposerUsagePopover
+        sessionKey={previewSessionKey}
+        context={composerContextUsage}
+        rounds={composerRoundUsage}
+        snapshots={contextGraphSnapshots}
+        hasHistory={hasHistory}
+        forceDrawer={multiplePanes}
+        sidebarHost={contextSidebarHost}
+        open={contextSidebarOpen}
+        onOpenChange={handleContextSidebarOpenChange}
+        onOpenFile={handleOpenFilePreview}
+      >
+        {(renderContextUsage) => createPortal(
+          <div
+            hidden={!composerActive}
+            aria-hidden={!composerActive}
+            data-testid={composerActive ? "active-pane-composer" : undefined}
+            data-active-composer={composerActive || undefined}
+          >
+            {waitingForSession ? null : composer(renderContextUsage)}
+          </div>,
+          composerMount,
+        )}
+      </ComposerUsagePopover>
+      {pane.previewPane}
     </section>
+    {subagentsEnabled ? (
+      <Suspense fallback={null}>
+        <SubagentTasksHost
+          client={client}
+          token={token}
+          sessionKey={session?.key ?? null}
+          historyEnabled={webuiCapabilities.includes("webui.subagents.history.v1")}
+          windowReady={messagesReady && (!initialHistoryLoading || displayMessages.length > 0)}
+          active={composerActive}
+          sidebarHost={contextSidebarHost}
+          forceDrawer={multiplePanes}
+          dismissToken={subagentDismissToken}
+          cliApps={cliApps}
+          mcpPresets={mcpPresets}
+          onOpenFilePreview={previewSessionKey ? openFilePreview : undefined}
+          onDetailOpenChange={handleSubagentSidebarOpenChange}
+          onOpenPromotedChat={!temporary ? onOpenSubagentChat : undefined}
+          renderComposer={!temporary ? renderSubagentComposer : undefined}
+          enabled={subagentsEnabled}
+          onContextChange={setSubagentContext}
+        />
+      </Suspense>
+    ) : null}
+    </SubagentTasksContext.Provider>
   );
 }

@@ -1,10 +1,7 @@
-"""xAI subscription provider with capability-gated hosted X Search."""
-
 from __future__ import annotations
 
 import asyncio
 import base64
-import hashlib
 import json
 import re
 import uuid
@@ -15,22 +12,24 @@ import httpx
 from loguru import logger
 
 from nanobot import __version__
+from nanobot.providers import oauth_catalog_parsing as catalog
 from nanobot.providers.base import (
     LLMProvider,
     LLMResponse,
     LLMUsage,
     ToolCallRequest,
-    resolve_stream_idle_timeout_s,
 )
-from nanobot.providers.oauth_model_catalog import OAuthModelCatalog, OAuthModelCatalogSnapshot
-from nanobot.providers.openai_responses import (
-    consume_sse_with_reasoning,
-    convert_messages,
-    convert_tools,
+from nanobot.providers.oauth_catalog_cache import (
+    OAuthCatalogAuthRequiredError,
+    OAuthModelCatalog,
+    OAuthModelCatalogSnapshot,
+    catalog_account_key,
 )
-from nanobot.providers.registry import ProviderModelSpec, find_by_name
+from nanobot.providers.openai_responses import ResponsesBackend
+from nanobot.providers.registry import ProviderModelSpec
 from nanobot.providers.xai_oauth import (
     XAI_CLIENT_VERSION,
+    XAIOAuthReauthRequiredError,
     get_xai_oauth_login_status,
     get_xai_oauth_storage_path,
     get_xai_oauth_token,
@@ -39,6 +38,7 @@ from nanobot.providers.xai_oauth import (
 DEFAULT_XAI_GROK_MODEL = "xai-grok/grok-4.6"
 DEFAULT_XAI_GROK_URL = "https://cli-chat-proxy.grok.com/v1/responses"
 DEFAULT_XAI_GROK_MODELS_URL = "https://cli-chat-proxy.grok.com/v1/models"
+# xAI leaves the default unspecified. Its balanced setting allows follow-up searches after a miss.
 _HOSTED_SEARCH_MAX_TURNS = 5
 _MAX_ERROR_BODY_CHARS = 1000
 _SENSITIVE_ERROR_KEYS = {
@@ -64,10 +64,6 @@ def _is_named_x_search_tool(value: object) -> bool:
 
 
 class XAIGrokProvider(LLMProvider):
-    """Call xAI's subscription proxy and expose supported hosted tools."""
-
-    # An incomplete hosted-tool stream can already have emitted answer text. Let the
-    # provider close that stream segment before its one bounded recovery attempt.
     supports_stream_recover_callback = True
 
     def __init__(
@@ -82,6 +78,10 @@ class XAIGrokProvider(LLMProvider):
         self.default_model = default_model
         self.proxy = proxy or None
         self._extra_body = dict(extra_body or {})
+        self._responses = ResponsesBackend()
+
+    async def aclose(self) -> None:
+        await self._responses.aclose()
 
     async def _supports_backend_search(self, model: str) -> bool:
         catalog = await asyncio.to_thread(
@@ -111,7 +111,11 @@ class XAIGrokProvider(LLMProvider):
         on_stream_recover: Callable[[], Awaitable[None]] | None = None,
     ) -> LLMResponse:
         wire_model = _strip_model_prefix(model or self.default_model)
-        system_prompt, input_items = convert_messages(messages)
+        prepared = self._responses.prepare(
+            messages, provider=f"xai_grok:{DEFAULT_XAI_GROK_URL.rstrip('/')}",
+            model=wire_model, tools=tools, tool_choice=tool_choice,
+        )
+        body = prepared.body
 
         stage = "oauth_token"
         try:
@@ -125,7 +129,7 @@ class XAIGrokProvider(LLMProvider):
             if not tools_are_explicit:
                 stage = "model_capabilities"
                 supports_backend_search = await self._supports_backend_search(wire_model)
-            converted_tools = convert_tools(tools or [])
+            converted_tools = cast(list[dict[str, Any]], body.get("tools", []))
             if isinstance(configured_tools, list):
                 converted_tools.extend(cast(list[dict[str, Any]], configured_tools))
             if supports_backend_search or configured_hosted_search:
@@ -137,12 +141,9 @@ class XAIGrokProvider(LLMProvider):
 
             hosted_search_enabled = supports_backend_search or configured_hosted_search
 
-            body: dict[str, Any] = {
-                "model": wire_model,
-                "store": False,
+            body.update({
                 "stream": True,
-                "instructions": system_prompt,
-                "input": input_items,
+                "instructions": body["instructions"] or "",
                 "include": ["reasoning.encrypted_content"],
                 "tools": converted_tools,
                 "tool_choice": tool_choice or "auto",
@@ -151,11 +152,8 @@ class XAIGrokProvider(LLMProvider):
                 "max_output_tokens": max_tokens,
                 "temperature": temperature,
                 "reasoning": _build_reasoning_options(reasoning_effort),
-            }
+            })
             if hosted_search_enabled:
-                # xAI's global default is intentionally unspecified. Five turns is
-                # their documented balanced setting and prevents a search from
-                # stopping after a single unsuccessful lookup.
                 body["max_turns"] = _HOSTED_SEARCH_MAX_TURNS
             if self._extra_body:
                 body.update(
@@ -194,7 +192,7 @@ class XAIGrokProvider(LLMProvider):
                     headers = _build_headers(token.access, wire_model)
                     stage = "xai_request_after_oauth_refresh"
                 except _XAIIncompleteHostedToolError as exc:
-                    retry_usage = _combine_usage(retry_usage, exc.usage)
+                    retry_usage = LLMUsage.combine(retry_usage, exc.usage)
                     cannot_recover_stream = exc.stream_output_emitted and on_stream_recover is None
                     if hosted_tool_retried or cannot_recover_stream:
                         exc.usage = retry_usage
@@ -210,7 +208,7 @@ class XAIGrokProvider(LLMProvider):
                     headers = _build_headers(token.access, wire_model)
 
             content, tool_calls, finish_reason, usage, reasoning_content = result
-            usage = _combine_usage(retry_usage, usage)
+            usage = LLMUsage.combine(retry_usage, usage)
             return LLMResponse(
                 content=content,
                 tool_calls=tool_calls,
@@ -292,14 +290,6 @@ def _build_reasoning_options(reasoning_effort: str | None) -> dict[str, str]:
     return options
 
 
-def _combine_usage(left: LLMUsage | None, right: LLMUsage | None) -> LLMUsage | None:
-    if left is None:
-        return right
-    if right is None:
-        return left
-    return left + right
-
-
 def _build_headers(token: str, model: str) -> dict[str, str]:
     conversation_id = str(uuid.uuid4())
     return {
@@ -342,9 +332,7 @@ class _XAIHTTPError(RuntimeError):
 
 
 class _XAIIncompleteHostedToolError(RuntimeError):
-    """A nominally successful xAI stream ended before a hosted tool did."""
-
-    should_retry = False  # _call_xai already performs the one safe recovery attempt.
+    should_retry = False
 
     def __init__(
         self,
@@ -406,43 +394,33 @@ async def _request_xai(
         if hosted_event is not None:
             await _track_and_forward_tool_event(hosted_event)
 
-    client_kwargs: dict[str, Any] = {"timeout": resolve_stream_idle_timeout_s()}
-    if proxy:
-        client_kwargs.update(proxy=proxy, trust_env=False)
-    async with httpx.AsyncClient(**client_kwargs) as client:
-        async with client.stream("POST", url, headers=headers, json=body) as response:
-            if response.status_code != 200:
-                content = await response.aread()
-                raw = content.decode("utf-8", "ignore")
-                raise _build_xai_http_error(response.status_code, response.headers, raw)
-            result = await consume_sse_with_reasoning(
-                response,
-                on_content_delta=(_forward_content_delta if on_content_delta is not None else None),
-                # Always observe tool events so protocol validation also works for
-                # non-streaming callers that did not request UI progress callbacks.
-                on_tool_call_delta=_track_and_forward_tool_event,
-                on_reasoning_delta=(
-                    _forward_thinking_delta if on_thinking_delta is not None else None
-                ),
-                on_response_event=_on_response_event,
+    result = await ResponsesBackend.sse_request(
+        url, headers, body, proxy=proxy, error_factory=_build_xai_http_error,
+        on_content_delta=(_forward_content_delta if on_content_delta is not None else None),
+        on_tool_call_delta=_track_and_forward_tool_event,
+        on_thinking_delta=(_forward_thinking_delta if on_thinking_delta is not None else None),
+        on_response_event=_on_response_event,
+    )
+    if result.finish_reason != "error" and active_hosted_tools:
+        active = list(active_hosted_tools.values())
+        for event in active:
+            await _track_and_forward_tool_event(
+                {
+                    **event,
+                    "phase": "error",
+                    "result": None,
+                    "error": "xAI ended the response before this hosted tool completed.",
+                }
             )
-            if result[2] != "error" and active_hosted_tools:
-                active = list(active_hosted_tools.values())
-                for event in active:
-                    await _track_and_forward_tool_event(
-                        {
-                            **event,
-                            "phase": "error",
-                            "result": None,
-                            "error": "xAI ended the response before this hosted tool completed.",
-                        }
-                    )
-                raise _XAIIncompleteHostedToolError(
-                    active,
-                    usage=result[3],
-                    stream_output_emitted=stream_output_emitted,
-                )
-            return result
+        raise _XAIIncompleteHostedToolError(
+            active,
+            usage=result.usage,
+            stream_output_emitted=stream_output_emitted,
+        )
+    return (
+        result.content or "", result.tool_calls, result.finish_reason,
+        result.usage, result.reasoning_content,
+    )
 
 
 def _xai_hosted_tool_event(event: dict[str, Any]) -> dict[str, Any] | None:
@@ -496,8 +474,6 @@ def _xai_hosted_tool_event(event: dict[str, Any]) -> dict[str, Any] | None:
         "call_id": str(call_id),
         "name": "x_search",
         "arguments": _xai_hosted_tool_arguments(item.get("input", item.get("arguments"))),
-        # Keep the useful search subtype, but do not persist large hosted results
-        # in WebUI activity messages. The model answer already carries citations.
         "result": {"name": tool_name},
     }
 
@@ -528,7 +504,7 @@ def _build_xai_http_error(
         retry_after=retry_after,
         error_type=error_type,
         error_code=error_code,
-        should_retry=_should_retry_status(status_code, error_type, error_code, raw),
+        should_retry=LLMProvider.retryable_http_status(status_code, error_type, error_code, raw),
         response_body=response_body,
     )
 
@@ -593,6 +569,13 @@ def _friendly_error(status_code: int, response_body: str | None = None) -> str:
 
 
 def _xai_error_response(exc: Exception) -> LLMResponse:
+    if isinstance(exc, XAIOAuthReauthRequiredError):
+        return LLMResponse(
+            content="xAI authorization expired. Please sign in again.",
+            finish_reason="error",
+            error_kind="oauth_auth_required",
+            error_should_retry=False,
+        )
     status_code = getattr(exc, "status_code", None)
     should_retry = getattr(exc, "should_retry", None)
     error_kind: str | None = None
@@ -607,7 +590,7 @@ def _xai_error_response(exc: Exception) -> LLMResponse:
     elif isinstance(exc, _XAIIncompleteHostedToolError):
         error_kind = "provider"
     if status_code is not None and should_retry is None:
-        should_retry = _should_retry_status(
+        should_retry = LLMProvider.retryable_http_status(
             int(status_code),
             getattr(exc, "error_type", None),
             getattr(exc, "error_code", None),
@@ -630,30 +613,13 @@ def _xai_error_response(exc: Exception) -> LLMResponse:
     )
 
 
-def _should_retry_status(
-    status_code: int,
-    error_type: str | None,
-    error_code: str | None,
-    content: str | None,
-) -> bool:
-    if status_code == 429:
-        return LLMProvider._is_retryable_429_response(  # pyright: ignore[reportPrivateUsage]
-            LLMResponse(
-                content=content or "",
-                finish_reason="error",
-                error_status_code=status_code,
-                error_type=error_type,
-                error_code=error_code,
-            )
-        )
-    return status_code in LLMProvider._RETRYABLE_STATUS_CODES or status_code >= 500  # pyright: ignore[reportPrivateUsage]
-
-
-def get_xai_grok_model_catalog(proxy: str | None = None) -> OAuthModelCatalogSnapshot:
+def get_xai_grok_model_catalog(
+    proxy: str | None = None, *, refresh: bool = False,
+) -> OAuthModelCatalogSnapshot:
     token = get_xai_oauth_login_status()
-    account_key = _catalog_account_key(getattr(token, "account_id", None))
+    account_key = catalog_account_key(getattr(token, "account_id", None))
     cache_key = f"{get_xai_oauth_storage_path()}\0{account_key}\0{proxy or ''}"
-    return _XAI_GROK_MODEL_CATALOG.get(cache_key=cache_key, proxy=proxy)
+    return _XAI_GROK_MODEL_CATALOG.get(cache_key=cache_key, proxy=proxy, refresh=refresh)
 
 
 def invalidate_xai_grok_model_catalog() -> None:
@@ -661,7 +627,10 @@ def invalidate_xai_grok_model_catalog() -> None:
 
 
 def _fetch_xai_grok_models(proxy: str | None) -> tuple[ProviderModelSpec, ...]:
-    token = get_xai_oauth_token(proxy=proxy)
+    try:
+        token = get_xai_oauth_token(proxy=proxy)
+    except XAIOAuthReauthRequiredError:
+        raise OAuthCatalogAuthRequiredError() from None
     client_kwargs: dict[str, Any] = {"timeout": 10.0, "follow_redirects": False}
     if proxy:
         client_kwargs.update(proxy=proxy, trust_env=False)
@@ -677,47 +646,26 @@ def _fetch_xai_grok_models(proxy: str | None) -> tuple[ProviderModelSpec, ...]:
 def _parse_xai_grok_models(payload: Any) -> tuple[ProviderModelSpec, ...]:
     if isinstance(payload, dict):
         payload_mapping = cast(dict[str, Any], payload)
-        rows: object = payload_mapping.get("data")
-        if not isinstance(rows, list):
-            rows = payload_mapping.get("models")
+        data = payload_mapping.get("data")
+        rows = cast(list[object], data) if isinstance(data, list) else payload_mapping.get("models")
     else:
         rows = payload
-    if not isinstance(rows, list):
-        return ()
-
-    fallback_models = _oauth_fallback_models("xai_grok")
-    fallback_by_id = {model.id.split("/", 1)[-1]: model for model in fallback_models}
+    fallback_by_id = catalog.fallback_by_wire_id("xai_grok")
     models: list[ProviderModelSpec] = []
     seen: set[str] = set()
-    for value in cast(list[object], rows):
-        if not isinstance(value, dict):
-            continue
-        row = cast(dict[str, Any], value)
-        meta = _catalog_mapping(row.get("_meta"))
-        raw_id = next(
-            (
-                candidate.strip()
-                for candidate in (
-                    row.get("id"),
-                    row.get("model"),
-                    row.get("modelId"),
-                    row.get("name"),
-                    meta.get("id"),
-                    meta.get("model"),
-                    meta.get("modelId"),
-                )
-                if isinstance(candidate, str) and candidate.strip()
-            ),
-            None,
+    for row in catalog.model_rows(rows):
+        meta = catalog.mapping(row.get("_meta"))
+        raw_id = catalog.first_text(row, "id", "model", "modelId", "name") or catalog.first_text(
+            meta, "id", "model", "modelId",
         )
-        if raw_id is None:
+        if not raw_id:
             continue
         wire_id = raw_id.split("/", 1)[-1]
         if wire_id in seen:
             continue
         seen.add(wire_id)
         fallback = fallback_by_id.get(wire_id)
-        label = _catalog_first_text(row, "display_name", "label", "name") or _catalog_first_text(
+        label = catalog.first_text(row, "display_name", "label", "name") or catalog.first_text(
             meta,
             "display_name",
             "label",
@@ -730,22 +678,22 @@ def _parse_xai_grok_models(payload: Any) -> tuple[ProviderModelSpec, ...]:
                 id=f"xai-grok/{wire_id}",
                 label=label,
                 description=(
-                    _catalog_first_text(row, "description")
-                    or _catalog_first_text(meta, "description")
+                    catalog.first_text(row, "description")
+                    or catalog.first_text(meta, "description")
                     or (fallback.description if fallback is not None else "")
                 ),
                 owned_by=(
-                    _catalog_first_text(row, "owned_by", "owner", "organization")
-                    or _catalog_first_text(meta, "owned_by", "owner", "organization")
+                    catalog.first_text(row, "owned_by", "owner", "organization")
+                    or catalog.first_text(meta, "owned_by", "owner", "organization")
                     or (fallback.owned_by if fallback is not None else "xAI")
                 ),
                 context_window=(
-                    _catalog_positive_int(row, "context_window", "context_length")
-                    or _catalog_positive_int(meta, "context_window", "context_length")
+                    catalog.positive_int(row, "context_window", "context_length")
+                    or catalog.positive_int(meta, "context_window", "context_length")
                     or (fallback.context_window if fallback is not None else None)
                 ),
-                reasoning_efforts=_catalog_reasoning_efforts(
-                    row.get("reasoning_efforts", meta.get("reasoning_efforts"))
+                reasoning_efforts=catalog.text_values(
+                    row.get("reasoning_efforts", meta.get("reasoning_efforts")), "effort", "value", "id",
                 ),
                 supports_backend_search=_catalog_bool_field(
                     row,
@@ -793,63 +741,17 @@ def _decode_access_token_claims(token: str) -> dict[str, Any]:
     return cast(dict[str, Any], claims) if isinstance(claims, dict) else {}
 
 
-def _oauth_fallback_models(provider_name: str) -> tuple[ProviderModelSpec, ...]:
-    spec = find_by_name(provider_name)
-    assert spec is not None
-    return spec.builtin_models
-
-
-def _catalog_account_key(account_id: object) -> str:
-    value = account_id if isinstance(account_id, str) else ""
-    return hashlib.sha256(value.encode()).hexdigest()[:16] if value else "anonymous"
-
-
-def _catalog_mapping(value: Any) -> dict[str, Any]:
-    return cast(dict[str, Any], value) if isinstance(value, dict) else {}
-
-
-def _catalog_first_text(row: dict[str, Any], *keys: str) -> str:
-    for key in keys:
-        value = row.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return ""
-
-
-def _catalog_positive_int(row: dict[str, Any], *keys: str) -> int | None:
-    for key in keys:
-        value = row.get(key)
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
-            return int(value)
-    return None
-
-
 def _catalog_bool_field(row: dict[str, Any], *keys: str) -> bool:
-    for key in keys:
-        value = row.get(key)
-        if isinstance(value, bool):
-            return value
-    meta = row.get("_meta")
-    return _catalog_bool_field(_catalog_mapping(meta), *keys) if isinstance(meta, dict) else False
-
-
-def _catalog_reasoning_efforts(value: Any) -> tuple[str, ...]:
-    if not isinstance(value, list):
-        return ()
-    efforts: list[str] = []
-    for item in cast(list[object], value):
-        if isinstance(item, str):
-            effort = item.strip()
-        elif isinstance(item, dict):
-            effort = _catalog_first_text(cast(dict[str, Any], item), "effort", "value", "id")
-        else:
-            effort = ""
-        if effort and effort not in efforts:
-            efforts.append(effort)
-    return tuple(efforts)
+    while row:
+        for key in keys:
+            value = row.get(key)
+            if isinstance(value, bool):
+                return value
+        row = catalog.mapping(row.get("_meta"))
+    return False
 
 
 _XAI_GROK_MODEL_CATALOG = OAuthModelCatalog(
-    fallback_models=_oauth_fallback_models("xai_grok"),
+    fallback_models=catalog.fallback_models("xai_grok"),
     fetch=_fetch_xai_grok_models,
 )

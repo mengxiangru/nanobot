@@ -1,63 +1,46 @@
-import { useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
-import {
-  Bot,
-  Brain,
-  Check,
-  ChevronDown,
-  CircleAlert,
-  Cloud,
-  Cpu,
-  Database,
-  Gem,
-  Grid3X3,
-  Hexagon,
-  Layers,
-  Loader2,
-  Moon,
-  Orbit,
-  Pencil,
-  Search,
-  Sparkles,
-  Triangle,
-  Waves,
-  Zap,
-  type LucideIcon,
-} from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState, type ComponentProps } from "react";
+import { Check, CircleAlert, Hexagon, Pencil, Plus } from "@/icons";
 import { useTranslation } from "react-i18next";
 
+import { SkeletonStatus } from "@/components/settings/shared/SkeletonStatus";
 import { Button } from "@/components/ui/button";
+import { ControlChevron } from "@/components/ui/control-chevron";
 import { ComboboxOption, useComboboxNavigation } from "@/components/ui/combobox";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Input } from "@/components/ui/input";
-import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { useLogoFallback } from "@/hooks/useLogoFallback";
-import { fetchProviderModels } from "@/lib/api";
+import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { SearchInput } from "@/components/ui/input";
+import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover";
+import { ProviderValueLogo } from "@/components/settings/shared/ProviderIcon";
+import { useProviderModelCatalog } from "@/hooks/useProviderModelCatalog";
+import { formatContextWindow } from "@/lib/model-context-format";
 import { providerBrand } from "@/lib/provider-brand";
+import { PROVIDER_ICONS } from "@/lib/provider-icons";
 import type { ProviderModelsPayload, SettingsPayload } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { Scrollbar } from "@/components/ui/scrollbar";
+import {
+  DEFERRED_MODEL_LIST_PROVIDERS,
+  DEFERRED_MODEL_LIST_QUERY_MIN_LENGTH,
+} from "../../../../../packages/client-events/provider-catalog";
 
-const DEFERRED_MODEL_LIST_PROVIDERS = new Set([
-  "aihubmix",
-  "atomic_chat",
-  "byteplus",
-  "byteplus_coding_plan",
-  "huggingface",
-  "lm_studio",
-  "modelscope",
-  "novita",
-  "ollama",
-  "openrouter",
-  "orcarouter",
-  "ovms",
-  "siliconflow",
-  "vllm",
-  "volcengine",
-  "volcengine_coding_plan",
-]);
-const DEFERRED_MODEL_LIST_QUERY_MIN_LENGTH = 2;
+export { formatContextWindow, formatModelContextWindow } from "@/lib/model-context-format";
 
 export function normalizeContextWindowTokens(value: number | null | undefined): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 200_000;
+}
+
+export function parseContextWindowTokens(value: string): number {
+  const match = /^(\d+(?:\.\d+)?)\s*([km]?)$/i.exec(value.trim());
+  if (!match) return NaN;
+  const exponent = { k: 3, m: 6 }[match[2].toLowerCase()] ?? 0;
+  const tokens = Number(`${match[1]}e${exponent}`);
+  return Number.isSafeInteger(tokens) && tokens > 0 ? tokens : NaN;
+}
+
+export function formatContextWindowInput(tokens: number): string {
+  if (!Number.isFinite(tokens)) return "";
+  if (tokens % 1_000_000 === 0) return `${tokens / 1_000_000}m`;
+  if (tokens % 1_000 === 0) return `${tokens / 1_000}k`;
+  return String(tokens);
 }
 
 function settingsProviderRow(
@@ -73,16 +56,10 @@ export function settingsProviderConfigured(
   provider: string | null | undefined,
   resolvedProvider?: string | null,
 ): boolean {
-  const row = settingsProviderRow(payload, provider);
-  if (row) return row.configured;
-  if (provider === "auto") {
-    const resolvedRow = settingsProviderRow(
-      payload,
-      resolvedProvider ?? payload.agent.resolved_provider ?? payload.agent.provider,
-    );
-    if (resolvedRow) return resolvedRow.configured;
-  }
-  return payload.agent.has_api_key;
+  const concreteProvider = provider === "auto"
+    ? resolvedProvider ?? payload.agent.resolved_provider ?? payload.agent.provider
+    : provider;
+  return settingsProviderRow(payload, concreteProvider)?.configured ?? false;
 }
 
 export function ProviderPicker({
@@ -92,6 +69,8 @@ export function ProviderPicker({
   emptyLabel,
   showProviderLogos = false,
   onChange,
+  onAddProvider,
+  onConfigureProvider,
 }: {
   providers: Array<{ name: string; label: string }>;
   value: string;
@@ -99,20 +78,33 @@ export function ProviderPicker({
   emptyLabel: string;
   showProviderLogos?: boolean;
   onChange: (provider: string) => void;
+  onAddProvider?: (trigger: HTMLButtonElement | null) => void;
+  onConfigureProvider?: (provider: string, trigger: HTMLButtonElement | null) => void;
 }) {
+  const { t } = useTranslation();
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const openingProviderSetup = useRef(false);
   const selectedProvider = providers.find((provider) => provider.name === value) ?? null;
-  const disabled = !!triggerProps?.disabled || providers.length === 0;
+  const disabled = !!triggerProps?.disabled || (providers.length === 0 && !onAddProvider);
 
   return (
-    <Select value={value} onValueChange={onChange} disabled={disabled}>
+    <Select value={value} onValueChange={(provider) => {
+      if (provider === ":add-provider") {
+        openingProviderSetup.current = true;
+        onAddProvider?.(triggerRef.current);
+      } else if (provider === ":configure-provider") {
+        openingProviderSetup.current = true;
+        onConfigureProvider?.(value, triggerRef.current);
+      } else onChange(provider);
+    }} disabled={disabled}>
         <SelectTrigger
+          ref={triggerRef}
           {...triggerProps}
           aria-label={triggerProps?.["aria-label"] ?? selectedProvider?.label ?? emptyLabel}
           type="button"
           disabled={disabled}
           className={cn(
-            "h-9 w-full justify-between rounded-full border-input bg-background px-3 text-[13px] font-normal shadow-none",
-            "settings-hover focus-visible:ring-2 focus-visible:ring-ring",
+            "w-full rounded-full font-normal",
             disabled && "text-muted-foreground",
           )}
         >
@@ -123,10 +115,15 @@ export function ProviderPicker({
                 showBrandLogos={showProviderLogos}
               />
             ) : null}
-            <span className="truncate">{selectedProvider?.label ?? emptyLabel}</span>
+            <span className="relative top-px truncate">{selectedProvider?.label ?? emptyLabel}</span>
           </span></SelectValue>
         </SelectTrigger>
-      <SelectContent>
+      <SelectContent onCloseAutoFocus={(event) => {
+        if (openingProviderSetup.current) {
+          event.preventDefault();
+          openingProviderSetup.current = false;
+        }
+      }}>
         {providers.map((provider) => {
           return (
             <SelectItem
@@ -145,6 +142,21 @@ export function ProviderPicker({
             </SelectItem>
           );
         })}
+        {onAddProvider || onConfigureProvider ? <>
+          {providers.length > 0 ? <SelectSeparator className="my-1 h-px bg-border" /> : null}
+          {onConfigureProvider && selectedProvider ? <SelectItem value=":configure-provider">
+            <span className="flex items-center gap-2">
+              <Pencil className="h-4 w-4 text-muted-foreground" aria-hidden />
+              {t("settings.providers.configureProvider", { provider: selectedProvider.label })}
+            </span>
+          </SelectItem> : null}
+          {onAddProvider ? <SelectItem value=":add-provider">
+            <span className="flex items-center gap-2">
+              <Plus className="h-4 w-4 text-muted-foreground" aria-hidden />
+              {t("settings.providers.addProvider", { defaultValue: "Add provider" })}
+            </span>
+          </SelectItem> : null}
+        </> : null}
       </SelectContent>
     </Select>
   );
@@ -160,6 +172,8 @@ export function ModelIdPicker({
   emptyLabel,
   searchPlaceholder,
   emptyMessage,
+  onProviderOAuthLogin,
+  providerSigningIn = false,
   onChange,
 }: {
   token: string;
@@ -171,17 +185,21 @@ export function ModelIdPicker({
   emptyLabel?: string;
   searchPlaceholder?: string;
   emptyMessage?: string;
-  onChange: (model: string) => void;
+  onProviderOAuthLogin?: (provider: string) => void;
+  providerSigningIn?: boolean;
+  onChange: (model: string, info?: ProviderModelsPayload["models"][number]) => void;
 }) {
   const { t } = useTranslation();
   const tx = (key: string, fallback: string) => t(key, { defaultValue: fallback });
-  const tokenRef = useRef(token);
-  tokenRef.current = token;
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [payload, setPayload] = useState<ProviderModelsPayload | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const catalogNoticeId = useId();
+  const catalogSignInRef = useRef<HTMLButtonElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const popoverContentRef = useRef<HTMLDivElement>(null);
+  const restoreInputOnClose = useRef(false);
+  const discardOnCloseRef = useRef(false);
+  const lastCommittedQueryRef = useRef<string | null>(null);
   const effectiveProvider =
     provider === "auto" ? settings.agent.resolved_provider ?? provider : provider;
   const hasConcreteProvider = Boolean(effectiveProvider && effectiveProvider !== "auto");
@@ -203,6 +221,19 @@ export function ModelIdPicker({
     !hasStaticModels &&
     hasConcreteProvider && providerConfigured && !providerUsesManualModelIds;
   const normalizedQuery = query.trim().toLowerCase();
+  const defersModelList =
+    providerRow?.model_catalog !== "local"
+    && DEFERRED_MODEL_LIST_PROVIDERS.has(effectiveProvider);
+  const hasDeferredSearchQuery =
+    normalizedQuery.length >= DEFERRED_MODEL_LIST_QUERY_MIN_LENGTH;
+  const shouldFetchModels =
+    canFetchModels && (!defersModelList || hasDeferredSearchQuery);
+  const { payload, loading, refreshing, failed, needsSignIn, retry } = useProviderModelCatalog({
+    revision: providerRow ?? settings,
+    token,
+    provider: effectiveProvider,
+    enabled: open && shouldFetchModels,
+  });
   const providerModels: ProviderModelsPayload["models"] = useMemo(
     () => hasStaticModels
       ? (models?.map((id) => ({ id })) ?? [])
@@ -220,60 +251,80 @@ export function ModelIdPicker({
     [normalizedQuery, providerModels],
   );
   const isCatalog = payload?.catalog_kind === "catalog";
-  const defersModelList = DEFERRED_MODEL_LIST_PROVIDERS.has(effectiveProvider);
-  const hasDeferredSearchQuery =
-    normalizedQuery.length >= DEFERRED_MODEL_LIST_QUERY_MIN_LENGTH;
-  const shouldFetchModels =
-    canFetchModels && (!defersModelList || hasDeferredSearchQuery);
   const waitingForModelSearch =
     open && canFetchModels && defersModelList && !hasDeferredSearchQuery;
   const hasModelList = hasStaticModels || payload?.status === "available";
+  const catalogNeedsSignIn = !hasStaticModels && needsSignIn;
   const showModels = Boolean(
-    hasModelList && (hasStaticModels || (payload && (!isCatalog || normalizedQuery))),
+    !catalogNeedsSignIn && hasModelList
+      && (hasStaticModels || (payload && (!isCatalog || normalizedQuery))),
   );
   const customCandidate = query.trim();
-  const allowCustomModel = !providerRequiresConfiguration;
+  const allowCustomModel = !providerRequiresConfiguration && !catalogNeedsSignIn;
   const exactQueryMatch = providerModels.some((model) => model.id === customCandidate);
   const showCustomModel = Boolean(
     allowCustomModel && customCandidate && !exactQueryMatch && customCandidate !== value,
   );
   const providerModelCount = payload?.model_count ?? providerModels.length;
   const modelUnconfigured = !value.trim() || !providerConfigured;
+  const showCatalogNotice = !hasStaticModels && (catalogNeedsSignIn
+    || (open && shouldFetchModels && !refreshing && failed));
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || loading) return;
+    if (catalogNeedsSignIn) catalogSignInRef.current?.focus();
+    else searchInputRef.current?.focus();
+  }, [open, catalogNeedsSignIn, loading]);
+
+  useEffect(() => {
     setQuery(providerUsesManualModelIds || !hasConcreteProvider ? value : "");
-  }, [open, effectiveProvider, hasConcreteProvider, providerUsesManualModelIds, value]);
+  }, [effectiveProvider, hasConcreteProvider, providerUsesManualModelIds, value]);
 
-  useEffect(() => {
-    if (!open || !shouldFetchModels) {
-      setPayload(null);
-      setError(null);
-      setLoading(false);
+  const openPicker = (nextQuery?: string) => {
+    if (nextQuery !== undefined || !open) {
+      setQuery(nextQuery ?? (providerUsesManualModelIds || !hasConcreteProvider ? value : ""));
+    }
+    restoreInputOnClose.current = false;
+    discardOnCloseRef.current = false;
+    lastCommittedQueryRef.current = null;
+    setOpen(true);
+  };
+
+  const closePicker = (restoreFocus = false) => {
+    restoreInputOnClose.current = restoreFocus;
+    setOpen(false);
+  };
+  const cancelPicker = (restoreFocus = false) => {
+    discardOnCloseRef.current = true;
+    closePicker(restoreFocus);
+  };
+  const commitPendingQuery = () => {
+    if (!allowCustomModel || discardOnCloseRef.current) return;
+    const candidate = query.trim();
+    if (!candidate || candidate === value || lastCommittedQueryRef.current === candidate) return;
+    lastCommittedQueryRef.current = candidate;
+    const info = providerModels.find((entry) => entry.id === candidate);
+    if (info) onChange(candidate, info);
+    else onChange(candidate);
+  };
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      commitPendingQuery();
+      discardOnCloseRef.current = false;
+      setOpen(false);
       return;
     }
-    let cancelled = false;
-    setPayload(null);
-    setError(null);
-    setLoading(true);
-    fetchProviderModels(tokenRef.current, effectiveProvider)
-      .then((nextPayload) => {
-        if (!cancelled) setPayload(nextPayload);
-      })
-      .catch((err) => {
-        if (!cancelled) setError((err as Error).message);
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [effectiveProvider, open, shouldFetchModels]);
-
+    discardOnCloseRef.current = false;
+    lastCommittedQueryRef.current = null;
+    setOpen(true);
+  };
   const selectModel = (model: string) => {
-    onChange(model);
-    setOpen(false);
+    discardOnCloseRef.current = true;
+    lastCommittedQueryRef.current = model;
+    const info = providerModels.find((entry) => entry.id === model);
+    if (info) onChange(model, info);
+    else onChange(model);
+    closePicker(true);
   };
   const navigationValues = useMemo(
     () => [
@@ -287,7 +338,7 @@ export function ModelIdPicker({
     values: navigationValues,
     selectedValue: value,
     onSelect: selectModel,
-    onClose: () => setOpen(false),
+    onClose: () => cancelPicker(true),
   });
 
   const renderModelRow = (
@@ -313,10 +364,9 @@ export function ModelIdPicker({
             {model.label ?? model.id}
           </span>
           {model.description || (model.label && model.label !== model.id) ? (
-            <span className="mt-0.5 block truncate text-[10.5px] text-muted-foreground">
-              {[model.label && model.label !== model.id ? model.id : null, model.description]
-                .filter(Boolean)
-                .join(" · ")}
+            <span className="mt-0.5 flex min-w-0 flex-wrap gap-x-2 text-ui-label text-muted-foreground">
+              {model.label && model.label !== model.id ? <span className="truncate font-mono">{model.id}</span> : null}{" "}
+              {model.description ? <span className="truncate">{model.description}</span> : null}
             </span>
           ) : null}
         </span>
@@ -329,60 +379,146 @@ export function ModelIdPicker({
   );
 
   return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
-        <Button
-          type="button"
-          variant="outline"
-          className={cn(
-            "h-9 w-full justify-between rounded-full border-input bg-background px-3 text-[13px] font-normal shadow-none",
-            "settings-hover focus-visible:ring-2 focus-visible:ring-ring",
-          )}
-        >
-          <span className="flex min-w-0 items-center gap-2">
+    <Popover open={open} onOpenChange={handleOpenChange}>
+      <PopoverAnchor asChild>
+        <div className="group relative w-full">
+          <span className="pointer-events-none absolute start-3 top-1/2 z-10 -translate-y-1/2">
             <ProviderPickerIcon
               provider={effectiveProvider}
               showBrandLogos={showProviderLogos}
               unconfigured={modelUnconfigured}
             />
-            <span
-              className={cn(
-                "min-w-0 truncate font-medium",
-                value ? "text-foreground" : "text-muted-foreground",
-              )}
-            >
-              {value || emptyLabel || tx("settings.models.selectModel", "Select model")}
-            </span>
           </span>
-          <ChevronDown className="ml-2 h-3.5 w-3.5 shrink-0 text-muted-foreground" aria-hidden />
-        </Button>
-      </PopoverTrigger>
-      <PopoverContent
-        align="end"
-        className="w-[var(--radix-popover-trigger-width)] max-w-[calc(100vw-2rem)] p-1.5"
-      >
-        <div className="p-1 pb-1.5">
-          <div className="relative">
-            <Search
-              className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground"
-              aria-hidden
-            />
-            <Input
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              {...navigation.inputProps}
-              placeholder={
-                searchPlaceholder || tx("settings.models.searchModels", "Search or type model ID")
+          <SearchInput
+            ref={searchInputRef}
+            type="search"
+            name="model-search"
+            autoComplete="off"
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            value={open && !catalogNeedsSignIn ? query : value}
+            readOnly={catalogNeedsSignIn}
+            onClick={() => openPicker()}
+            onChange={(event) => openPicker(event.target.value)}
+            onBlur={(event) => {
+              if (!open) return;
+              const nextFocus = event.relatedTarget as Node | null;
+              if (nextFocus && popoverContentRef.current?.contains(nextFocus)) return;
+              commitPendingQuery();
+              closePicker(false);
+            }}
+            {...navigation.inputProps}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing) return;
+              if (!open && ["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) {
+                event.preventDefault();
+                openPicker();
+                return;
               }
-              aria-label={
-                searchPlaceholder || tx("settings.models.searchModels", "Search or type model ID")
-              }
-              className="h-8 rounded-full pl-8 pr-3 text-[12px]"
-            />
-          </div>
+              navigation.inputProps.onKeyDown(event);
+            }}
+            placeholder={open
+              ? searchPlaceholder || tx("settings.models.searchModels", "Search or type model ID")
+              : emptyLabel || tx("settings.models.selectModel", "Select model")}
+            aria-label={emptyLabel || tx("settings.models.selectModel", "Select model")}
+            aria-expanded={open}
+            aria-describedby={showCatalogNotice ? catalogNoticeId : undefined}
+            className="h-9 appearance-none ps-9 pe-9 text-[13px] font-medium [&::-webkit-search-cancel-button]:appearance-none [&::-webkit-search-decoration]:appearance-none"
+          />
+          <span className="pointer-events-none absolute end-3 top-1/2 -translate-y-1/2">
+            <ControlChevron className={cn("transition-transform duration-150 motion-reduce:transition-none", open && "rotate-180")} />
+          </span>
         </div>
+      </PopoverAnchor>
+      <PopoverContent
+        ref={popoverContentRef}
+        align="end"
+        onOpenAutoFocus={(event) => event.preventDefault()}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault();
+          if (restoreInputOnClose.current) {
+            restoreInputOnClose.current = false;
+            searchInputRef.current?.focus({ preventScroll: true });
+          }
+        }}
+        onEscapeKeyDown={() => {
+          discardOnCloseRef.current = true;
+          restoreInputOnClose.current = true;
+        }}
+        onInteractOutside={(event) => {
+          if (event.target === searchInputRef.current) event.preventDefault();
+          else restoreInputOnClose.current = false;
+        }}
+        className="flex w-[var(--radix-popover-trigger-width)] max-w-[calc(100vw-2rem)] flex-col p-1.5"
+      >
 
-        {providerRequiresConfiguration ? (
+        {showCatalogNotice ? (
+          <div className="mx-1 mb-1.5 flex items-start gap-2 rounded-control bg-muted/60 px-2.5 py-2 text-[11px] leading-4">
+            {catalogNeedsSignIn ? <ProviderPickerIcon
+              provider={effectiveProvider}
+              showBrandLogos={showProviderLogos}
+            /> : null}
+            <div className="min-w-0 flex-1">
+              <div id={catalogNoticeId} role="status">
+                {catalogNeedsSignIn ? (
+                  <p className="font-medium text-foreground">
+                    {tx("settings.models.catalogAuthRequired", "Authorization expired. Please sign in again.")}
+                  </p>
+                ) : (
+                  <>
+                    {payload?.status === "auth_error" ? (
+                      <p className="break-words font-medium text-destructive">
+                        {payload.message || tx("settings.models.catalogAuthError", "Authentication failed. Check your API key.")}
+                      </p>
+                    ) : null}
+                    <p className={payload?.status === "auth_error" ? "mt-1 text-muted-foreground" : "font-medium text-foreground"}>
+                      <button
+                        type="button"
+                        className="rounded-sm text-left underline decoration-current/30 underline-offset-2 hover:text-foreground hover:decoration-current focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        onClick={() => {
+                          void retry();
+                          searchInputRef.current?.focus();
+                        }}
+                      >
+                        {tx("settings.models.catalogUnavailable", "Refresh failed. Click to retry")}
+                      </button>
+                    </p>
+                    {payload?.status === "error" && payload.message ? (
+                      <p className="mt-1 break-words text-muted-foreground">{payload.message}</p>
+                    ) : null}
+                  </>
+                )}
+                {!catalogNeedsSignIn && payload?.status === "available" ? <p className="mt-1 text-muted-foreground">
+                  {payload.source !== "fallback"
+                    ? tx("settings.models.catalogStale", "Cached list may be out of date.")
+                    : tx("settings.models.catalogFallback", "Built-in list may be out of date.")}
+                </p> : null}
+              </div>
+              {catalogNeedsSignIn && onProviderOAuthLogin && providerRow?.oauth_login_supported ? (
+                <Button
+                  ref={catalogSignInRef}
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="mt-2 h-7 rounded-full px-3 text-[11px]"
+                  disabled={providerSigningIn}
+                  aria-describedby={catalogNoticeId}
+                  onClick={() => {
+                    closePicker();
+                    onProviderOAuthLogin(effectiveProvider);
+                  }}
+                >
+                  {providerSigningIn
+                    ? tx("settings.oauth.signingIn", "Signing in...")
+                    : tx("settings.oauth.signInAgain", "Sign in again")}
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
+        {catalogNeedsSignIn ? null : providerRequiresConfiguration ? (
           <div className="px-2 py-1.5 text-[11px] leading-4 text-muted-foreground">
             {tx("settings.models.providerNotConfigured", "Configure this provider before loading models.")}
           </div>
@@ -403,14 +539,25 @@ export function ModelIdPicker({
             {tx("settings.models.searchCatalog", "Search this provider’s model catalog.")}
           </div>
         ) : loading ? (
-          <div className="flex items-center gap-2 px-2 py-1.5 text-[11px] text-muted-foreground">
-            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-            {tx("settings.models.loadingModels", "Loading models...")}
-          </div>
-        ) : error || payload?.status === "error" ? (
-          <div className="px-2 py-1.5 text-[11px] leading-4 text-muted-foreground">
-            {payload?.message || error || tx("settings.models.loadFailed", "Model list unavailable.")}
-          </div>
+          <SkeletonStatus
+            label={tx("settings.models.loadingModels", "Loading models...")}
+            className="text-[12px]"
+          >
+            {["w-3/5", "w-4/5", "w-1/2"].map((width) => (
+              <div key={width} className="flex items-center justify-between gap-2 px-2 py-1.5">
+                <div className="h-5 w-5 shrink-0 rounded-md bg-muted-foreground/20" />
+                <div className="min-w-0 flex-1">
+                  <div className="flex h-[1.5em] items-center">
+                    <div className={cn("h-3 rounded bg-muted-foreground/20", width)} />
+                  </div>
+                  {providerHasManagedModels ? <div className="mt-0.5 flex h-[1.5em] items-center text-ui-label">
+                    <div className="h-2.5 w-2/5 rounded bg-muted-foreground/10" />
+                  </div> : null}
+                </div>
+                <div className="ml-2 h-2.5 w-7 shrink-0 rounded bg-muted-foreground/10" />
+              </div>
+            ))}
+          </SkeletonStatus>
         ) : payload?.status === "not_configured" ? (
           <div className="px-2 py-1.5 text-[11px] leading-4 text-muted-foreground">
             {tx("settings.models.providerNotConfigured", "Configure this provider before loading models.")}
@@ -433,8 +580,9 @@ export function ModelIdPicker({
           <div
             {...navigation.listProps}
             aria-label={searchPlaceholder || tx("settings.models.selectModel", "Select model")}
-            className="max-h-[16rem] overflow-y-auto pr-0.5 scrollbar-thin scrollbar-track-transparent"
+            className="max-h-[16rem] overflow-y-auto"
           >
+            <Scrollbar compact />
             {showModels
               ? visibleModels.map((model) =>
                 renderModelRow(model, { selected: model.id === value }),
@@ -461,33 +609,14 @@ export function ModelIdPicker({
             ) : null}
           </div>
         ) : showModels ? (
-          <div className="px-2 py-1.5 text-[11px] text-muted-foreground">
-            {tx("settings.models.noModelResults", "No matching models.")}
+          <div className="px-2 py-4 text-center text-ui-label text-muted-foreground">
+            {tx("settings.models.noModelResults", "No matching models")}
           </div>
         ) : null}
 
       </PopoverContent>
     </Popover>
   );
-}
-
-export function formatContextWindow(tokens: number): string {
-  if (tokens >= 1_000_000) {
-    const value = tokens / 1_000_000;
-    return `${Number.isInteger(value) ? value.toFixed(0) : value.toFixed(1)}M`;
-  }
-  if (tokens >= 1_000) {
-    const value = tokens / 1_000;
-    return `${Number.isInteger(value) ? value.toFixed(0) : value.toFixed(1)}K`;
-  }
-  return String(tokens);
-}
-
-export function formatModelContextWindow(tokens: number): string {
-  if (tokens === 65_536) return "64K";
-  if (tokens === 262_144) return "256K";
-  if (tokens === 1_048_576) return "1M";
-  return formatContextWindow(tokens);
 }
 
 export function ProviderPickerIcon({
@@ -499,10 +628,6 @@ export function ProviderPickerIcon({
   showBrandLogos: boolean;
   unconfigured?: boolean;
 }) {
-  const brand = providerBrand(provider);
-  const Icon = PROVIDER_ICONS[provider] ?? Hexagon;
-  const { logoUrl, onLogoError, onLogoLoad } = useLogoFallback(brand?.logoUrls);
-
   if (unconfigured) {
     return (
       <span
@@ -510,50 +635,22 @@ export function ProviderPickerIcon({
         className="grid h-5 w-5 shrink-0 place-items-center text-amber-700 dark:text-amber-200"
         aria-hidden
       >
-        <CircleAlert className="h-4 w-4" strokeWidth={1.8} />
+        <CircleAlert className="h-4 w-4" />
       </span>
     );
   }
 
-  if (showBrandLogos && logoUrl) {
-    return (
-      <span
-        data-testid={`provider-picker-logo-${provider}`}
-        className="grid h-5 w-5 shrink-0 place-items-center overflow-hidden rounded-md border border-border/35 bg-background"
-        aria-hidden
-      >
-        <img
-          src={logoUrl}
-          alt=""
-          decoding="async"
-          loading="lazy"
-          className="h-3.5 w-3.5 object-contain"
-          onLoad={onLogoLoad}
-          onError={onLogoError}
-        />
-      </span>
-    );
+  if (showBrandLogos && providerBrand(provider)) {
+    return <ProviderValueLogo provider={provider} surface="provider-picker" />;
   }
 
-  if (showBrandLogos && brand) {
-    return (
-      <span
-        data-testid={`provider-picker-logo-fallback-${provider}`}
-        className="grid h-5 w-5 shrink-0 place-items-center rounded-md text-[7.5px] font-semibold text-white"
-        style={{ backgroundColor: brand.color }}
-        aria-hidden
-      >
-        {brand.initials}
-      </span>
-    );
-  }
-
+  const Icon = PROVIDER_ICONS[provider] ?? Hexagon;
   return (
     <span
       className="grid h-5 w-5 shrink-0 place-items-center rounded-md bg-muted text-muted-foreground"
       aria-hidden
     >
-      <Icon className="h-3 w-3" strokeWidth={2} />
+      <Icon className="h-3 w-3" />
     </span>
   );
 }
@@ -566,47 +663,3 @@ export function optionRowsWithCurrent(
   return [{ name: value, label: value }, ...options];
 }
 
-export const PROVIDER_ICONS: Record<string, LucideIcon> = {
-  custom: Hexagon,
-  openrouter: Sparkles,
-  orcarouter: Sparkles,
-  skywork: Sparkles,
-  aihubmix: Triangle,
-  anthropic: Brain,
-  openai: Bot,
-  deepseek: Waves,
-  zhipu: Grid3X3,
-  dashscope: Cloud,
-  modelscope: Layers,
-  moonshot: Moon,
-  minimax: Zap,
-  minimax_anthropic: Brain,
-  groq: Cpu,
-  huggingface: Layers,
-  gemini: Gem,
-  mistral: Orbit,
-  siliconflow: Layers,
-  volcengine: Cloud,
-  volcengine_coding_plan: Cloud,
-  byteplus: Cloud,
-  byteplus_coding_plan: Cloud,
-  qianfan: Database,
-  ant_ling: Sparkles,
-  azure_openai: Cloud,
-  bedrock: Database,
-  bocha: Search,
-  brave: Search,
-  duckduckgo: Search,
-  exa: Search,
-  jina: Search,
-  kagi: Search,
-  olostep: Search,
-  searxng: Search,
-  tavily: Search,
-  vllm: Cpu,
-  ollama: Cpu,
-  lm_studio: Cpu,
-  atomic_chat: Cpu,
-  ovms: Cpu,
-  nvidia: Zap,
-};

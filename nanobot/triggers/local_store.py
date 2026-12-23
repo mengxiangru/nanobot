@@ -1,8 +1,5 @@
-"""Workspace-scoped local trigger store and delivery queue."""
-
 from __future__ import annotations
 
-import errno
 import json
 import os
 import secrets
@@ -15,8 +12,9 @@ from typing import Any, cast
 from filelock import FileLock
 from loguru import logger
 
+from nanobot.triggers.invocation import trigger_command
 from nanobot.triggers.local_types import LocalTrigger, TriggerDelivery, TriggerRunRecord
-from nanobot.utils.helpers import truncate_text
+from nanobot.utils.helpers import atomic_write_text, truncate_text
 from nanobot.utils.run_records import write_run_record as write_automation_run_record
 
 _TRIGGER_ID_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
@@ -27,22 +25,21 @@ _PROCESSING_RECOVERY_ERROR = "delivery was recovered from interrupted processing
 
 
 class TriggerStoreError(RuntimeError):
-    """Base class for trigger store errors."""
+    pass
 
 
 class TriggerNotFoundError(TriggerStoreError):
-    """Raised when a trigger ID does not exist."""
+    pass
 
 
 class TriggerDisabledError(TriggerStoreError):
-    """Raised when a trigger is disabled."""
+    pass
 
 
 class LocalTriggerStore:
-    """Persistent local triggers for one workspace."""
-
-    def __init__(self, workspace_path: Path):
-        self.workspace_path = Path(workspace_path)
+    def __init__(self, workspace_path: Path, *, gateway_workspace: str | None = None):
+        self._gateway_workspace = gateway_workspace
+        self.workspace_path = Path(workspace_path).expanduser().resolve()
         self.root = self.workspace_path / "triggers"
         self.store_path = self.root / "triggers.json"
         self.inbox_dir = self.root / "inbox"
@@ -50,6 +47,9 @@ class LocalTriggerStore:
         self.failed_dir = self.root / "failed"
         self.runs_dir = self.root / "runs"
         self._lock = FileLock(str(self.root / ".lock"))
+
+    def command_for(self, trigger_id: str) -> str:
+        return trigger_command(trigger_id, self.workspace_path, gateway_workspace=self._gateway_workspace)
 
     def create(
         self,
@@ -61,7 +61,6 @@ class LocalTriggerStore:
         sender_id: str = "trigger",
         origin_metadata: dict[str, Any] | None = None,
     ) -> LocalTrigger:
-        """Create a new session-bound local trigger."""
         clean_name = _clean_name(name)
         channel = channel.strip()
         chat_id = chat_id.strip()
@@ -83,7 +82,7 @@ class LocalTriggerStore:
                 chat_id=chat_id,
                 session_key=session_key,
                 sender_id=sender_id.strip() or "trigger",
-                origin_metadata=dict(origin_metadata or {}),
+                origin_metadata=origin_metadata or {},
                 created_at_ms=now,
                 updated_at_ms=now,
             )
@@ -92,7 +91,6 @@ class LocalTriggerStore:
             return trigger
 
     def list_triggers(self, *, include_disabled: bool = False) -> list[LocalTrigger]:
-        """List triggers in this workspace."""
         self._ensure_dirs()
         with self._lock:
             triggers = self._load_triggers_unlocked()
@@ -106,7 +104,6 @@ class LocalTriggerStore:
         *,
         include_disabled: bool = True,
     ) -> list[LocalTrigger]:
-        """List triggers bound to one session key."""
         return [
             trigger
             for trigger in self.list_triggers(include_disabled=include_disabled)
@@ -114,13 +111,11 @@ class LocalTriggerStore:
         ]
 
     def get(self, trigger_id: str) -> LocalTrigger | None:
-        """Return one trigger by ID."""
         self._ensure_dirs()
         with self._lock:
             return self._find_unlocked(self._load_triggers_unlocked(), trigger_id)
 
     def enable(self, trigger_id: str, *, enabled: bool) -> LocalTrigger | None:
-        """Enable or disable a trigger."""
         self._ensure_dirs()
         with self._lock:
             triggers = self._load_triggers_unlocked()
@@ -133,7 +128,6 @@ class LocalTriggerStore:
             return trigger
 
     def update(self, trigger_id: str, *, name: str | None = None) -> LocalTrigger | None:
-        """Update mutable trigger fields."""
         self._ensure_dirs()
         with self._lock:
             triggers = self._load_triggers_unlocked()
@@ -147,7 +141,6 @@ class LocalTriggerStore:
             return trigger
 
     def delete(self, trigger_id: str) -> bool:
-        """Delete a trigger by ID."""
         trigger_id = trigger_id.strip()
         self._ensure_dirs()
         with self._lock:
@@ -160,7 +153,6 @@ class LocalTriggerStore:
             return True
 
     def enqueue(self, trigger_id: str, content: str) -> TriggerDelivery:
-        """Queue a delivery for the gateway process to consume."""
         trigger_id = trigger_id.strip()
         if not content.strip():
             raise ValueError("trigger message is required")
@@ -200,7 +192,6 @@ class LocalTriggerStore:
             return delivery
 
     def claim_deliveries(self, *, limit: int = 20) -> list[TriggerDelivery]:
-        """Move pending deliveries into processing and return them."""
         self._ensure_dirs()
         claimed: list[TriggerDelivery] = []
         with self._lock:
@@ -220,7 +211,6 @@ class LocalTriggerStore:
         return claimed
 
     def recover_processing_deliveries(self) -> int:
-        """Requeue deliveries left in processing by an interrupted gateway."""
         self._ensure_dirs()
         recovered = 0
         with self._lock:
@@ -240,7 +230,6 @@ class LocalTriggerStore:
         return recovered
 
     def complete_delivery(self, delivery: TriggerDelivery) -> None:
-        """Delete a claimed delivery after it is handled."""
         if delivery.path is None:
             return
         self._ensure_dirs()
@@ -248,7 +237,6 @@ class LocalTriggerStore:
             delivery.path.unlink(missing_ok=True)
 
     def retry_delivery(self, delivery: TriggerDelivery, error: str) -> bool:
-        """Retry a claimed delivery unless it exceeded the attempt limit."""
         if delivery.path is None:
             return False
         self._ensure_dirs()
@@ -263,7 +251,6 @@ class LocalTriggerStore:
         error: str | None = None,
         run_at_ms: int | None = None,
     ) -> None:
-        """Record the latest delivery status on a trigger."""
         self._ensure_dirs()
         run_at_ms = run_at_ms or _now_ms()
         with self._lock:
@@ -286,7 +273,6 @@ class LocalTriggerStore:
             self._save_triggers_unlocked(triggers)
 
     def write_run_record(self, run_id: str, record: dict[str, Any]) -> Path:
-        """Write an internal audit record for one local trigger delivery."""
         self._ensure_dirs()
         return write_automation_run_record(self.runs_dir, run_id, record)
 
@@ -299,7 +285,6 @@ class LocalTriggerStore:
         error: str | None = None,
         response: str | None = None,
     ) -> Path:
-        """Write the durable audit record for one local trigger delivery."""
         if trigger is None:
             trigger = self.get(delivery.trigger_id)
         record = _delivery_run_record(delivery, trigger)
@@ -409,27 +394,7 @@ class LocalTriggerStore:
 
     @staticmethod
     def _atomic_write(path: Path, content: str) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-        try:
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                f.write(content)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_path, path)
-            with suppress(PermissionError):
-                fd = os.open(str(path.parent), os.O_RDONLY)
-                try:
-                    try:
-                        os.fsync(fd)
-                    except OSError as exc:
-                        if exc.errno != errno.EINVAL:
-                            raise
-                finally:
-                    os.close(fd)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
+        atomic_write_text(path, content)
 
 
 def _new_trigger_id(existing_ids: set[str]) -> str:

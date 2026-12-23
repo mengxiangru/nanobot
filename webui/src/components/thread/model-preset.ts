@@ -10,7 +10,7 @@ function compactModelName(modelName: string | null): string | null {
   return leaf || trimmed;
 }
 
-export interface ModelBadgeInfo {
+interface ModelBadgeInfo {
   label: string | null;
   model: string | null;
   provider: string | null;
@@ -47,7 +47,7 @@ export function toModelBadgeInfo(
     : settings?.agent.model || modelName || null;
   const label = preset
     ? preset.is_default
-      ? preset.label?.trim() || "Default"
+      ? "Default"
       : preset.name.trim()
     : scopedPreset || compactModelName(model);
   const rawProvider = preset?.provider
@@ -91,6 +91,8 @@ export function modelPresetOptionsFromSettings(
       return {
         name,
         model: preset.model,
+        contextWindowTokens: preset.context_window_tokens,
+        reasoningEffort: preset.reasoning_effort,
         provider: preset.resolved_provider || preset.provider,
       };
     });

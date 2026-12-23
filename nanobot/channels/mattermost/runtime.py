@@ -1,5 +1,3 @@
-"""Mattermost channel implementation using WebSocket + REST API."""
-
 from __future__ import annotations
 
 import asyncio
@@ -11,11 +9,14 @@ from typing import Any, cast
 import httpx
 from pydantic import Field, model_validator
 
+from nanobot.bus.delivery import ChannelNotReadyError
 from nanobot.bus.events import OutboundMessage
+from nanobot.bus.outbound_events import ProgressEvent
 from nanobot.bus.queue import MessageBus
 from nanobot.channels.base import BaseChannel
 from nanobot.config.paths import get_media_dir
 from nanobot.config_base import Base
+from nanobot.events import ContextCompactionEvent
 from nanobot.pairing import PAIRING_CODE_META_KEY, format_pairing_reply, generate_code, is_approved
 from nanobot.utils.helpers import safe_filename, split_message
 
@@ -62,7 +63,6 @@ class MattermostConfig(Base):
     @model_validator(mode="before")
     @classmethod
     def _inherit_thread_policy(cls, data: Any) -> Any:
-        """Preserve the existing group policy unless a thread override is set."""
         if not isinstance(data, dict):
             return data
         raw = cast(dict[str, Any], data)
@@ -85,8 +85,6 @@ def _server_url_to_ws_url(server_url: str) -> str:
 
 
 class MattermostChannel(BaseChannel):
-    """Mattermost channel using WebSocket + REST API."""
-
     name = "mattermost"
     display_name = "Mattermost"
 
@@ -116,7 +114,6 @@ class MattermostChannel(BaseChannel):
         self._stream_root_ids: dict[str, str] = {}
         self._thread_context_attempted: set[str] = set()
 
-    # Lifecycle ----------------------------------------------------------------
 
     async def start(self) -> None:
         if not self.config.server_url or not self.config.token:
@@ -166,7 +163,6 @@ class MattermostChannel(BaseChannel):
             await self._http_client.aclose()
             self._http_client = None
 
-    # WebSocket ----------------------------------------------------------------
 
     async def _ws_listen_loop(self) -> None:
         import websockets
@@ -202,7 +198,6 @@ class MattermostChannel(BaseChannel):
         elif event == "post_deleted":
             await self._handle_post_deleted_event(msg)
 
-    # Event: posted ------------------------------------------------------------
 
     async def _handle_posted_event(self, msg: dict[str, Any]) -> None:
         data = cast(dict[str, Any], msg.get("data", {}))
@@ -247,7 +242,7 @@ class MattermostChannel(BaseChannel):
 
         if not await self._is_allowed(sender_id, channel_id, channel_type):
             if is_dm and self.config.dm.enabled:
-                code = generate_code(self.name, str(sender_id))
+                code = generate_code(self.name, str(sender_id), on_change=self._pairing_changed)
                 await self.send(
                     OutboundMessage(
                         channel=self.name,
@@ -275,7 +270,7 @@ class MattermostChannel(BaseChannel):
         session_key = f"mattermost:{channel_id}:{thread_ts}" if thread_ts else None
 
         try:
-            await self._add_reaction(channel_id, post_id, self.config.react_emoji)
+            await self._add_reaction(post_id, self.config.react_emoji)
         except Exception:
             self.logger.debug("add reaction failed")
 
@@ -312,7 +307,6 @@ class MattermostChannel(BaseChannel):
             is_dm=is_dm,
         )
 
-    # Event: action ------------------------------------------------------------
 
     async def _handle_action_event(self, msg: dict[str, Any]) -> None:
         data = cast(dict[str, Any], msg.get("data", {}))
@@ -339,7 +333,6 @@ class MattermostChannel(BaseChannel):
             metadata={"mattermost": {"channel_type": channel_type, "is_action": True}},
         )
 
-    # Event: post_deleted ------------------------------------------------------
 
     async def _handle_post_deleted_event(self, msg: dict[str, Any]) -> None:
         data = cast(dict[str, Any], msg.get("data", {}))
@@ -361,7 +354,6 @@ class MattermostChannel(BaseChannel):
             self._stream_last_content.pop(sid, None)
             self._stream_committed.pop(sid, None)
 
-    # Permission / policy ------------------------------------------------------
 
     def is_allowed(self, sender_id: str) -> bool:
         return True
@@ -448,7 +440,6 @@ class MattermostChannel(BaseChannel):
             self.logger.warning("failed to resolve email for {}: {}", user_id, e)
             return None
 
-    # Thread context -----------------------------------------------------------
 
     async def _with_thread_context(self, text: str, *, channel_id: str, root_id: str) -> str:
         key = f"{channel_id}:{root_id}"
@@ -489,12 +480,14 @@ class MattermostChannel(BaseChannel):
             return text
         return "Mattermost thread context before this mention:\n" + "\n".join(lines) + f"\n\nCurrent message:\n{text}"
 
-    # Send ---------------------------------------------------------------------
 
     async def send(self, msg: OutboundMessage) -> None:
-        if not self._http_client:
-            self.logger.warning("client not initialized")
+        if isinstance(msg.event, ContextCompactionEvent) and not (
+            msg.event.notify or self.show_compaction_notices
+        ):
             return
+        if not self._http_client:
+            raise ChannelNotReadyError("Mattermost client not initialized")
 
         try:
             chat_id = msg.chat_id
@@ -507,12 +500,8 @@ class MattermostChannel(BaseChannel):
 
             file_ids: list[str] = []
             for media_path in msg.media or []:
-                try:
-                    fid = await self._upload_file(chat_id, media_path)
-                    if fid:
-                        file_ids.append(fid)
-                except Exception:
-                    self.logger.exception("Failed to upload file {}", media_path)
+                fid = await self._upload_file(chat_id, media_path)
+                file_ids.append(fid)
 
             if msg.content or file_ids:
                 text = msg.content or " "
@@ -524,22 +513,31 @@ class MattermostChannel(BaseChannel):
                         file_ids=(file_ids if i == 0 else None) or None,
                     )
 
-            if not meta.get("_progress") and meta.get("message_id"):
-                try:
-                    await self._remove_reaction(meta["message_id"], self.config.react_emoji)
-                except Exception:
-                    self.logger.debug("remove reaction failed")
-                if self.config.done_emoji:
-                    try:
-                        await self._add_reaction(chat_id, meta["message_id"], self.config.done_emoji)
-                    except Exception:
-                        self.logger.debug("done reaction failed")
+            if not isinstance(msg.event, ProgressEvent) and (message_id := meta.get("message_id")):
+                await self._finish_reactions(message_id, message_id)
 
         except Exception:
             self.logger.exception("Error sending message")
             raise
 
-    # Streaming -----------------------------------------------------------------
+
+    async def _finish_reactions(self, incoming_id: str | None, done_id: str | None) -> None:
+        if incoming_id:
+            try:
+                await self._remove_reaction(incoming_id, self.config.react_emoji)
+            except Exception:
+                self.logger.debug("remove reaction failed")
+        if done_id and self.config.done_emoji:
+            try:
+                await self._add_reaction(done_id, self.config.done_emoji)
+            except Exception:
+                self.logger.debug("done reaction failed")
+
+    @staticmethod
+    def _stream_root(meta: dict[str, Any]) -> str | None:
+        nested = meta.get("mattermost")
+        mm_meta = cast(dict[str, Any], nested) if isinstance(nested, dict) else {}
+        return mm_meta.get("root_id") or mm_meta.get("thread_ts") or meta.get("root_id")
 
     async def send_delta(
         self,
@@ -556,9 +554,7 @@ class MattermostChannel(BaseChannel):
             return
 
         meta = metadata or {}
-        stream_id = cast(str, stream_id or meta.get("_stream_id") or chat_id)
-        stream_end = stream_end or bool(meta.get("_stream_end"))
-        resuming = resuming or bool(meta.get("_resuming"))
+        stream_id = stream_id or chat_id
 
         if stream_end:
             committed = self._stream_committed.get(stream_id, "")
@@ -575,18 +571,8 @@ class MattermostChannel(BaseChannel):
                     self._clear_stream_state(stream_id)
                 return
 
-            if final and not meta.get("_progress"):
-                mm_meta = (
-                    cast(dict[str, Any], meta.get("mattermost", {}) or {})
-                    if isinstance(meta.get("mattermost"), dict)
-                    else {}
-                )
-                root_id = cast(str | None, (
-                    mm_meta.get("root_id")
-                    or mm_meta.get("thread_ts")
-                    or meta.get("root_id")
-                    or self._stream_root_ids.get(stream_id)
-                ))
+            if final:
+                root_id = self._stream_root(meta) or self._stream_root_ids.get(stream_id)
                 chunks = split_message(final, MATTERMOST_MAX_MESSAGE_LEN)
                 first_post_id: str | None = None
                 try:
@@ -601,16 +587,7 @@ class MattermostChannel(BaseChannel):
                     self.logger.exception("stream final post failed")
                     raise
 
-                if meta.get("message_id"):
-                    try:
-                        await self._remove_reaction(meta["message_id"], self.config.react_emoji)
-                    except Exception:
-                        self.logger.debug("remove reaction failed")
-                if first_post_id and self.config.done_emoji:
-                    try:
-                        await self._add_reaction(chat_id, first_post_id, self.config.done_emoji)
-                    except Exception:
-                        self.logger.debug("done reaction failed")
+                await self._finish_reactions(meta.get("message_id"), first_post_id)
 
             self._clear_stream_state(stream_id)
             return
@@ -618,15 +595,7 @@ class MattermostChannel(BaseChannel):
         if not delta.strip():
             return
 
-        mm_meta = (
-            cast(dict[str, Any], meta.get("mattermost", {}) or {})
-            if isinstance(meta.get("mattermost"), dict)
-            else {}
-        )
-        root_id = cast(
-            str | None,
-            mm_meta.get("root_id") or mm_meta.get("thread_ts") or meta.get("root_id"),
-        )
+        root_id = self._stream_root(meta)
         if root_id:
             self._stream_root_ids[stream_id] = root_id
         committed = self._stream_committed.get(stream_id, "")
@@ -642,7 +611,6 @@ class MattermostChannel(BaseChannel):
         self._stream_last_content.pop(stream_id, None)
         self._stream_committed.pop(stream_id, None)
 
-    # API helpers ---------------------------------------------------------------
 
     def _require_http_client(self) -> httpx.AsyncClient:
         if self._http_client is None:
@@ -677,27 +645,19 @@ class MattermostChannel(BaseChannel):
             body["file_ids"] = file_ids
         return await self._api_post("/api/v4/posts", body)
 
-    async def _upload_file(self, channel_id: str, file_path: str) -> str | None:
+    async def _upload_file(self, channel_id: str, file_path: str) -> str:
         path = Path(file_path)
-        if not path.exists():
-            self.logger.warning("file not found: {}", file_path)
-            return None
-
-        try:
-            files = {"files": (path.name, path.read_bytes())}
-            resp = await self._require_http_client().post(
-                "/api/v4/files",
-                data={"channel_id": channel_id},
-                files=files,
-            )
-            resp.raise_for_status()
-            data = cast(dict[str, Any], resp.json())
-            infos = cast(list[dict[str, Any]], data.get("file_infos", []))
-            if infos:
-                return infos[0].get("id")
-        except Exception as e:
-            self.logger.warning("file upload failed for {}: {}", file_path, e)
-        return None
+        files = {"files": (path.name, path.read_bytes())}
+        resp = await self._require_http_client().post(
+            "/api/v4/files", data={"channel_id": channel_id}, files=files,
+        )
+        resp.raise_for_status()
+        data = cast(dict[str, Any], resp.json())
+        infos = cast(list[dict[str, Any]], data.get("file_infos", []))
+        file_id = infos[0].get("id") if infos else None
+        if not isinstance(file_id, str) or not file_id:
+            raise ValueError(f"Mattermost upload returned no file id for {file_path}")
+        return file_id
 
     async def _download_file(self, file_id: str) -> str | None:
         try:
@@ -717,7 +677,7 @@ class MattermostChannel(BaseChannel):
             self.logger.warning("file download failed for {}: {}", file_id, e)
             return None
 
-    async def _add_reaction(self, channel_id: str, post_id: str, emoji: str) -> None:
+    async def _add_reaction(self, post_id: str, emoji: str) -> None:
         if not self._self_id or not emoji:
             return
         await self._api_post("/api/v4/reactions", {

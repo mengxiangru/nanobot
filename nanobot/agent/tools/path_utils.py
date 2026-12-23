@@ -1,5 +1,3 @@
-"""Shared path helpers for workspace-scoped tools."""
-
 from pathlib import Path
 
 from nanobot.config.paths import get_media_dir
@@ -14,7 +12,6 @@ def resolve_workspace_path(
     extra_allowed_files: list[Path] | None = None,
     include_media_dir: bool = True,
 ) -> Path:
-    """Resolve path against workspace and enforce allowed directory containment."""
     media_roots = [get_media_dir()] if include_media_dir else []
     extra_roots = [*media_roots, *(extra_allowed_dirs or [])] if allowed_dir else None
     return resolve_allowed_path(

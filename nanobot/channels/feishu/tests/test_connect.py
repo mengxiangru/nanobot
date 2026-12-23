@@ -11,8 +11,10 @@ from nanobot.channels.feishu.connect import FeishuConnectStore
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", [False, True])
 async def test_feishu_cancel_wins_over_inflight_confirmation(
     monkeypatch: pytest.MonkeyPatch,
+    shutdown: bool,
 ) -> None:
     poll_started = threading.Event()
     release_poll = threading.Event()
@@ -52,15 +54,20 @@ async def test_feishu_cancel_wins_over_inflight_confirmation(
 
     store = FeishuConnectStore()
     started = await store.handle("start", {})
+    assert store.has_pending_work is True
     query = {"session_id": [started["session_id"]]}
     poll_task = asyncio.create_task(store.handle("poll", query))
     assert await asyncio.to_thread(poll_started.wait, 5)
 
-    cancelled = await store.handle("cancel", query)
+    if shutdown:
+        await store.close()
+    else:
+        cancelled = await store.handle("cancel", query)
+        assert cancelled["status"] == "cancelled"
     release_poll.set()
     completed = await poll_task
 
-    assert cancelled["status"] == "cancelled"
+    assert store.has_pending_work is False
     assert completed["status"] == "cancelled"
     assert saved_results == []
 
@@ -120,3 +127,48 @@ async def test_feishu_cancel_does_not_interleave_with_registration_save(
 
     assert completed["status"] == "succeeded"
     assert cancelled["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_feishu_remove_assistant_updates_config_and_clears_pairing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from nanobot import pairing
+    from nanobot.channels.feishu.config import feishu_default_config
+    from nanobot.channels.feishu.instances import remove_feishu_instance
+    from nanobot.config import loader as config_loader
+
+    defaults = feishu_default_config()
+    two_instances = {
+        "instances": [
+            {"id": "default", "name": "First", "enabled": True, "appId": "cli_1", "appSecret": "sec_1"},
+            {"id": "support", "name": "Support", "enabled": False, "appId": "cli_2", "appSecret": "sec_2"},
+        ],
+    }
+    after_second = remove_feishu_instance(two_instances, defaults, "support")
+    assert [item["id"] for item in after_second["instances"]] == ["default"]
+
+    after_last = remove_feishu_instance(after_second, defaults, "default")
+    assert len(after_last["instances"]) == 1
+    assert after_last["instances"][0]["id"] == "default"
+    assert after_last["instances"][0]["enabled"] is False
+    assert after_last["instances"][0]["appId"] == ""
+
+    with pytest.raises(ValueError, match="unknown Feishu instance id"):
+        remove_feishu_instance(two_instances, defaults, "missing")
+
+    fake_config = SimpleNamespace(channels=SimpleNamespace(feishu=two_instances))
+    saved_configs: list[Any] = []
+    cleared_channels: list[str] = []
+    monkeypatch.setattr(config_loader, "load_config", lambda: fake_config)
+    monkeypatch.setattr(config_loader, "save_config", lambda cfg: saved_configs.append(cfg.channels.feishu))
+    monkeypatch.setattr(pairing, "clear_channel", lambda ch: cleared_channels.append(ch))
+
+    store = FeishuConnectStore()
+    removed = await store.handle("start", {"operation": ["remove"], "instance_id": ["support"]})
+    assert removed["status"] == "removed"
+    assert removed["instance_id"] == "support"
+    assert [item["id"] for item in saved_configs[-1]["instances"]] == ["default"]
+    assert cleared_channels == ["feishu.support"]

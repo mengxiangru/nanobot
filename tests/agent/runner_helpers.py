@@ -1,23 +1,22 @@
-"""Compatibility helpers while runner tests migrate to immutable runtimes."""
-
 from __future__ import annotations
 
 from typing import Any
 
+from nanobot.agent.context_governance import MeasuredArchivePrefix
 from nanobot.agent.runner import AgentRunSpec
 from nanobot.config.schema import AgentDefaults
 from nanobot.providers.base import GenerationSettings, LLMProvider
 from nanobot.utils.llm_runtime import LLMRuntime
 
 
-def make_run_spec(provider: LLMProvider, **kwargs: Any) -> AgentRunSpec:
-    """Build a run spec from the pre-runtime test arguments.
+async def failed_test_consolidator(
+    _messages: list[dict[str, Any]],
+    _prefix: MeasuredArchivePrefix | None,
+) -> None:
+    pass
 
-    Keeping this translation in test support makes production's execution
-    contract strict while avoiding irrelevant setup noise in runner behavior
-    tests.  New tests should pass ``runtime`` to ``AgentRunSpec`` directly when
-    runtime identity is itself under test.
-    """
+
+def make_run_spec(provider: LLMProvider, **kwargs: Any) -> AgentRunSpec:
     model = kwargs.pop("model")
     context_window_tokens = kwargs.pop(
         "context_window_tokens",
@@ -51,4 +50,5 @@ def make_run_spec(provider: LLMProvider, **kwargs: Any) -> AgentRunSpec:
         ),
         context_window_tokens=context_window_tokens,
     )
+    kwargs.setdefault("consolidate_history", failed_test_consolidator)
     return AgentRunSpec(runtime=runtime, **kwargs)

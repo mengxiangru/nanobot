@@ -20,7 +20,7 @@
         }
       },
       "groupPolicy": {
-        "label": "Comportamiento en grupos",
+        "label": "Reglas de grupo",
         "choices": {
           "mention": "Solo menciones",
           "open": "Todos los mensajes",
@@ -32,10 +32,10 @@
         "placeholder": "ID de usuario separados por comas"
       },
       "topicIsolation": {
-        "label": "Aislamiento por tema",
+        "label": "Sesiones por tema",
         "choices": {
-          "true": "Una sesión separada por tema",
-          "false": "Una sesión compartida para el grupo"
+          "true": "Sesiones separadas",
+          "false": "Sesión compartida"
         }
       },
       "name": {
@@ -54,7 +54,7 @@
         "label": "emoji hecho"
       },
       "toolHintPrefix": {
-        "label": "Prefijo de sugerencia de herramienta"
+        "label": "Prefijo de indicación"
       },
       "replyToMessage": {
         "label": "Responder al mensaje",
@@ -73,6 +73,7 @@
     }
   },
   "custom": {
+    "addAssistant": "Añadir otro asistente",
     "toggleAssistant": "Activar el asistente {{name}}",
     "configured": "Conectado",
     "needsSetup": "Necesita autorización",
@@ -82,6 +83,13 @@
     "waiting": "Esperando autorización...",
     "connected": "Feishu está conectado.",
     "stopped": "Conexión detenida.",
-    "connecting": "Conectando..."
+    "connecting": "Conectando...",
+    "reauthorize": "Volver a autorizar",
+    "removeAssistant": "Eliminar",
+    "removeAssistantLabel": "Eliminar {{name}}",
+    "removeAssistantTitle": "¿Eliminar {{name}}?",
+    "removeAssistantDescription": "Esto detendrá y eliminará este asistente junto con sus usuarios emparejados. Los demás asistentes de Feishu no se verán afectados.",
+    "removeLastAssistantDescription": "Esto detendrá el asistente y borrará sus credenciales de Feishu y usuarios emparejados. Podrás volver a autorizarlo más tarde.",
+    "removeAssistantConfirm": "Eliminar asistente"
   }
 }

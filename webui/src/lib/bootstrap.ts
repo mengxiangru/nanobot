@@ -11,7 +11,6 @@ export class BootstrapAuthRequiredError extends Error {
   }
 }
 
-/** Read a previously saved bootstrap secret from localStorage. */
 export function loadSavedSecret(): string {
   if (typeof window === "undefined") return "";
   try {
@@ -21,7 +20,6 @@ export function loadSavedSecret(): string {
   }
 }
 
-/** Persist the bootstrap secret so page reloads don't re-prompt. */
 export function saveSecret(secret: string): void {
   try {
     window.localStorage.setItem(SECRET_STORAGE_KEY, secret);
@@ -30,7 +28,6 @@ export function saveSecret(secret: string): void {
   }
 }
 
-/** Clear the saved bootstrap secret (sign out). */
 export function clearSavedSecret(): void {
   try {
     window.localStorage.removeItem(SECRET_STORAGE_KEY);
@@ -62,10 +59,6 @@ export function consumeUrlBootstrapSecret(): string {
   return secret;
 }
 
-/**
- * Fetch a short-lived token + the WebSocket path from the gateway's
- * ``/webui/bootstrap`` endpoint.
- */
 export async function fetchBootstrap(
   baseUrl: string = "",
   secret: string = "",
@@ -93,13 +86,6 @@ export async function fetchBootstrap(
   return body;
 }
 
-/** Derive a WebSocket URL from the current window location and the server-provided path.
- *
- * Keeps the path segment exactly as the server registered it: the root ``/``
- * stays ``/`` and non-root paths are not given an extra trailing slash. This
- * matters because some WS servers dispatch handshakes based on the literal
- * path, not a normalised form.
- */
 export function deriveWsUrl(
   wsPath: string,
   token: string | null | undefined,

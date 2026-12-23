@@ -1,4 +1,5 @@
 import type { SlashCommand } from "@/lib/types";
+import { commandParts } from "../../../packages/client-core/gateway-outbox";
 
 type ResolvedSlashCommandLifecycle =
   | "side_channel"
@@ -6,23 +7,18 @@ type ResolvedSlashCommandLifecycle =
   | "stop_active_turn"
   | "agent_turn";
 
-function slashCommandName(content: string): string {
-  return content.split(/\s+/, 1)[0];
-}
-
-function slashCommandArgs(content: string, commandName: string): string {
-  return content.slice(commandName.length).trim();
+export function isRegisteredSlashCommand(content: string, slashCommands: SlashCommand[]): boolean {
+  const { name } = commandParts(content);
+  return slashCommands.some((item) => item.command === name);
 }
 
 export function matchingSlashCommand(
   content: string,
   slashCommands: SlashCommand[],
 ): SlashCommand | null {
-  const commandName = slashCommandName(content);
-  if (!commandName.startsWith("/")) return null;
-  const command = slashCommands.find((item) => item.command === commandName);
-  if (!command) return null;
-  if (slashCommandArgs(content, command.command).length > 0 && !command.acceptsArgs) return null;
+  const { name, hasArgs } = commandParts(content);
+  const command = slashCommands.find((item) => item.command === name);
+  if (!command || (hasArgs && !command.acceptsArgs)) return null;
   return command;
 }
 
@@ -33,7 +29,7 @@ export function slashCommandLifecycle(
   const command = matchingSlashCommand(content, slashCommands);
   if (!command) return null;
   if (command.lifecycle === "agent_turn_with_args") {
-    return slashCommandArgs(content, command.command).length > 0
+    return commandParts(content).hasArgs
       ? "agent_turn"
       : "side_channel";
   }
@@ -48,4 +44,13 @@ export function isSideChannelLifecycle(
     || lifecycle === "finalize_active_turn"
     || lifecycle === "stop_active_turn"
   );
+}
+
+export function isNamedLocalTriggerCommand(
+  content: string,
+  slashCommands: SlashCommand[],
+): boolean {
+  const { name, hasArgs } = commandParts(content);
+  return name === "/trigger" && hasArgs
+    && (!slashCommands.length || slashCommands.some((command) => command.command === name));
 }
